@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Web server: a client can only change itself. Before, any connection could rename another client or change its coalition or radios by naming its id, and anyone could send or receive voice as another client from anywhere. Now updates for another client's id are dropped, an id that is already connected is refused from another address, and voice and UDP pings for an id are only accepted from the address of the client that connected with it. A client that reconnects from the same address takes its id over and the old connection is closed. Banned addresses are kept off voice too.
+
 ## IL2-SRS 1.0.6.0-beta.1
 
 ### Added
