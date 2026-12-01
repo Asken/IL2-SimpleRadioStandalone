@@ -191,6 +191,18 @@ SELECT last_insert_rowid();";
                    token.StartsWith(TokenMarker, StringComparison.Ordinal);
         }
 
+        /// <summary>The prefix of a token ("srsc_&lt;prefix&gt;_..."), or null when it has none.</summary>
+        public static string ReadPrefix(string token)
+        {
+            if (!LooksLikeToken(token))
+            {
+                return null;
+            }
+
+            var end = token.IndexOf('_', TokenMarker.Length);
+            return end > TokenMarker.Length ? token.Substring(TokenMarker.Length, end - TokenMarker.Length) : null;
+        }
+
         public static byte[] Hash(string token) => SHA256.HashData(Encoding.UTF8.GetBytes(token));
 
         private static void WriteRoles(SqliteConnection connection, SqliteTransaction transaction, long id,

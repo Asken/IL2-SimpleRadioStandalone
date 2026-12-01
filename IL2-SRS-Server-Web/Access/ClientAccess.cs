@@ -72,7 +72,15 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
         /// <summary>The rule name in events about credential checks.</summary>
         public const string CredentialRule = "credential";
 
-        internal const int MaxFailures = 5;
+        /// <summary>Failed attempts with one credential's prefix in a minute before the credential is locked.</summary>
+        internal const int MaxCredentialFailures = 5;
+
+        /// <summary>
+        /// Failed attempts from one address with tokens that match no credential, in a minute, before the address
+        /// is locked for such tokens. Higher, since many clients can share one address.
+        /// </summary>
+        internal const int MaxAddressFailures = 30;
+
         internal static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(1);
         internal static readonly TimeSpan BlockTime = TimeSpan.FromMinutes(1);
         private static readonly TimeSpan LastUsedPrecision = TimeSpan.FromMinutes(1);
@@ -88,7 +96,9 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
         // Connected clients with a credential, by credential id and by guid; changed under _lock.
         private readonly Dictionary<long, SRSClientSession> _sessionsByCredential = new();
         private readonly Dictionary<string, SRSClientSession> _sessionsByGuid = new(StringComparer.Ordinal);
-        private readonly ConcurrentDictionary<IPAddress, FailureCount> _failures = new();
+        // Failed attempts by credential prefix (the prefix of an existing credential) and by address (others).
+        private readonly ConcurrentDictionary<string, FailureCount> _credentialFailures = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<IPAddress, FailureCount> _addressFailures = new();
         private readonly ConcurrentDictionary<long, DateTime> _pendingLastUsed = new();
         private readonly Timer _timer;
         private IReadOnlyList<IClientAdmissionRule> _rules;
@@ -362,13 +372,15 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
             session.Auth = null;
             var ip = session.RemoteAddress;
             var ipText = ip?.ToString();
+            session.SentAuth = !string.IsNullOrWhiteSpace(auth);
 
             ClientCredentialRecord credential = null;
-            if (!string.IsNullOrWhiteSpace(auth))
+            if (session.SentAuth)
             {
-                credential = CheckToken(auth, ip, client, now);
+                credential = CheckToken(auth, ip, client, now, out var failure);
                 if (credential == null)
                 {
+                    ClientAuthResult.SendFinal(session, ClientAuthResult.Refused(failure));
                     return new ClientAdmission { Allowed = false };
                 }
             }
@@ -390,6 +402,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
             if (refusedBy != null)
             {
                 PublishRefused(client, ipText, refusedBy, refusal, "connect", info, null);
+                ClientAuthResult.SendFinal(session,
+                    ClientAuthResult.Refused(ClientAuthResult.Rule, refusedBy, refusal, roles));
                 return new ClientAdmission { Allowed = false };
             }
 
@@ -402,9 +416,11 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
                     var current = Find(credential.Id);
                     if (current == null || !current.IsActive(DateTime.UtcNow))
                     {
+                        var revoked = current == null || current.IsRevoked;
                         PublishRefused(client, ipText, CredentialRule,
-                            current?.IsRevoked == true ? "credential revoked" : "credential expired", "connect", info,
-                            null);
+                            revoked ? "credential revoked" : "credential expired", "connect", info, null);
+                        ClientAuthResult.SendFinal(session,
+                            ClientAuthResult.Refused(revoked ? ClientAuthResult.Revoked : ClientAuthResult.Expired));
                         return new ClientAdmission { Allowed = false };
                     }
 
@@ -413,6 +429,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
                     {
                         PublishRefused(client, ipText, CredentialRule,
                             "credential already in use by another client", "connect", info, null);
+                        ClientAuthResult.SendFinal(session, ClientAuthResult.Refused(ClientAuthResult.InUse));
                         return new ClientAdmission { Allowed = false };
                     }
 
@@ -434,6 +451,11 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
                 session.Credential = info;
                 session.Roles = roles;
                 session.ActiveFlags = flags.Select(FlagKey).ToList();
+                if (session.SentAuth)
+                {
+                    // Sent with the SYNC reply.
+                    session.PendingAuthResult = ClientAuthResult.Accepted(info, roles, flags);
+                }
             }
 
             if (credential != null)
@@ -504,6 +526,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
                 if (refusedBy != null)
                 {
                     PublishRefused(client, ipText, refusedBy, refusal, triggerText, session.Credential, requested);
+                    ClientAuthResult.SendFinal(session,
+                        ClientAuthResult.Refused(ClientAuthResult.Rule, refusedBy, refusal, context.Roles));
                     return false;
                 }
 
@@ -549,6 +573,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
                 {
                     PublishRefused(client, ipText, refusedBy, refusal, "recheck", session.Credential,
                         new JsonObject { ["recheck"] = reason });
+                    ClientAuthResult.SendFinal(session,
+                        ClientAuthResult.Refused(ClientAuthResult.Rule, refusedBy, refusal, context.Roles));
                 }
                 else
                 {
@@ -710,11 +736,19 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
                 var now = DateTime.UtcNow;
                 CheckExpiry(now);
                 FlushLastUsed(now);
-                foreach (var entry in _failures)
+                foreach (var entry in _credentialFailures)
                 {
                     if (entry.Value.IsIdle(now))
                     {
-                        _failures.TryRemove(entry);
+                        _credentialFailures.TryRemove(entry);
+                    }
+                }
+
+                foreach (var entry in _addressFailures)
+                {
+                    if (entry.Value.IsIdle(now))
+                    {
+                        _addressFailures.TryRemove(entry);
                     }
                 }
             }
@@ -724,34 +758,51 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
             }
         }
 
-        /// <summary>The active credential for a token, or null after publishing why not.</summary>
-        private ClientCredentialRecord CheckToken(string auth, IPAddress ip, SRClient client, DateTime now)
+        /// <summary>
+        /// The active credential for a token, or null after publishing why not; <paramref name="failure"/> is then
+        /// the reason code for the client. Failures are counted per credential when the token has the prefix of
+        /// one, so a lockout doesn't reach others behind the same address, and per address otherwise.
+        /// </summary>
+        private ClientCredentialRecord CheckToken(string auth, IPAddress ip, SRClient client, DateTime now,
+            out string failure)
         {
-            var failures = ip == null ? null : _failures.GetOrAdd(ip, _ => new FailureCount());
+            var snapshot = _snapshot;
+            var prefix = ClientCredentialStore.ReadPrefix(auth);
+            var owner = prefix != null && snapshot.ByPrefix.TryGetValue(prefix, out var known) ? known : null;
+            var failures = owner != null
+                ? _credentialFailures.GetOrAdd(owner.Prefix, _ => new FailureCount(MaxCredentialFailures))
+                : ip != null
+                    ? _addressFailures.GetOrAdd(ip, _ => new FailureCount(MaxAddressFailures))
+                    : null;
             if (failures != null && failures.IsBlocked(now))
             {
-                PublishCredentialFailed(client, ip, "too many failed attempts", null);
+                failure = ClientAuthResult.Locked;
+                PublishCredentialFailed(client, ip, "too many failed attempts", owner);
                 return null;
             }
 
             ClientCredentialRecord credential = null;
-            if (ClientCredentialStore.LooksLikeToken(auth))
+            if (owner != null)
             {
-                _snapshot.ByHash.TryGetValue(Convert.ToHexString(ClientCredentialStore.Hash(auth)), out credential);
+                snapshot.ByHash.TryGetValue(Convert.ToHexString(ClientCredentialStore.Hash(auth)), out credential);
             }
 
-            var reason = credential == null ? "unknown credential"
-                : credential.IsRevoked ? "credential revoked"
-                : credential.IsExpired(now) ? "credential expired"
-                : null;
-            if (reason == null)
+            // Revoked and expired are only told once the secret matched; a wrong secret is just invalid.
+            (failure, var reason) = credential == null ? (ClientAuthResult.Invalid, "unknown credential")
+                : credential.IsRevoked ? (ClientAuthResult.Revoked, "credential revoked")
+                : credential.IsExpired(now) ? (ClientAuthResult.Expired, "credential expired")
+                : (null, null);
+            if (failure == null)
             {
                 return credential;
             }
 
-            if (failures != null && failures.Add(now))
+            // Only guesses count: a revoked or expired credential that keeps reconnecting doesn't lock itself.
+            if (credential == null && failures != null && failures.Add(now))
             {
-                Logger.Warn($"{ip}: {MaxFailures} failed client credentials in a minute; refusing credentials from it for a minute");
+                Logger.Warn(owner != null
+                    ? $"Client credential {owner.Prefix}: {MaxCredentialFailures} failed attempts in a minute; refusing it for a minute"
+                    : $"{ip}: {MaxAddressFailures} unknown client credentials in a minute; refusing unknown credentials from it for a minute");
             }
 
             PublishCredentialFailed(client, ip, reason, credential);
@@ -828,6 +879,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
                     "expired", credential, null);
             }
 
+            ClientAuthResult.SendFinal(session, ClientAuthResult.Refused(
+                reason == ClientRolesChangeReason.Expired ? ClientAuthResult.Expired : ClientAuthResult.Revoked));
             Logger.Info($"Disconnecting client {session.SRSGuid}: its credential {credentialId} was {(reason == ClientRolesChangeReason.Expired ? "expired" : "revoked")}");
             try
             {
@@ -1060,6 +1113,12 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
                 All = all;
                 ById = all.ToDictionary(r => r.Id);
                 ByHash = new Dictionary<string, ClientCredentialRecord>(StringComparer.Ordinal);
+                ByPrefix = new Dictionary<string, ClientCredentialRecord>(StringComparer.Ordinal);
+                foreach (var record in all.Where(r => r.Prefix != null))
+                {
+                    ByPrefix[record.Prefix] = record;
+                }
+
                 foreach (var record in all.Where(r => r.TokenHash != null))
                 {
                     ByHash[Convert.ToHexString(record.TokenHash)] = record;
@@ -1069,13 +1128,20 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
             public IReadOnlyList<ClientCredentialRecord> All { get; }
             public Dictionary<long, ClientCredentialRecord> ById { get; }
             public Dictionary<string, ClientCredentialRecord> ByHash { get; }
+            public Dictionary<string, ClientCredentialRecord> ByPrefix { get; }
         }
 
-        /// <summary>Failed credentials from one address in the last minute.</summary>
+        /// <summary>Failed attempts with one credential, or from one address, in the last minute.</summary>
         private sealed class FailureCount
         {
             private readonly Queue<DateTime> _times = new();
+            private readonly int _limit;
             private DateTime _blockedUntil;
+
+            public FailureCount(int limit)
+            {
+                _limit = limit;
+            }
 
             public bool IsBlocked(DateTime now)
             {
@@ -1092,7 +1158,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
                 {
                     Trim(now);
                     _times.Enqueue(now);
-                    if (_times.Count < MaxFailures)
+                    if (_times.Count < _limit)
                     {
                         return false;
                     }

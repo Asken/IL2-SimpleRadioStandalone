@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Network;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Plugins;
 using NetCoreServer;
@@ -43,6 +44,26 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         /// it has been checked. Never log it.
         /// </summary>
         internal string Auth { get; set; }
+
+        /// <summary>
+        /// True when the message that registered this connection had an <c>Auth</c>; only then does the client get
+        /// an <c>AuthResult</c>.
+        /// </summary>
+        internal bool SentAuth { get; set; }
+
+        private Newtonsoft.Json.Linq.JObject _pendingAuthResult;
+        private int _finalAuthResultSent;
+
+        /// <summary>The <c>AuthResult</c> for the SYNC reply, once; null when there is none (or it was taken).</summary>
+        internal Newtonsoft.Json.Linq.JObject PendingAuthResult
+        {
+            set => Interlocked.Exchange(ref _pendingAuthResult, value);
+        }
+
+        internal Newtonsoft.Json.Linq.JObject TakePendingAuthResult() => Interlocked.Exchange(ref _pendingAuthResult, null);
+
+        /// <summary>True the first time it is called: a refused client gets one last <c>AuthResult</c> at most.</summary>
+        internal bool TryClaimFinalAuthResult() => Interlocked.Exchange(ref _finalAuthResultSent, 1) == 0;
 
         /// <summary>The client this connection registered, once it has.</summary>
         internal SRClient Client { get; set; }

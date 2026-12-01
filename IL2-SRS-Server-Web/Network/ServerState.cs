@@ -175,10 +175,14 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             {
                 if (client.ClientSession is SRSClientSession session &&
                     session.Socket?.RemoteEndPoint is IPEndPoint remoteEndPoint &&
-                    BanStore.Normalize(remoteEndPoint.Address).Equals(address) &&
-                    KickClient(client.ClientGuid))
+                    BanStore.Normalize(remoteEndPoint.Address).Equals(address))
                 {
-                    disconnected++;
+                    // A client that sent a credential is told why it goes.
+                    ClientAuthResult.SendFinal(session, ClientAuthResult.Refused(ClientAuthResult.Banned));
+                    if (KickClient(client.ClientGuid))
+                    {
+                        disconnected++;
+                    }
                 }
             }
 

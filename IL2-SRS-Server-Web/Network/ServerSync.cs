@@ -560,7 +560,10 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 Version = ReleaseMetadata.Version
             };
 
-            session.Send(replyMessage.Encode());
+            // A client that sent Auth learns what came of it in its SYNC reply; others get the reply as always.
+            var reply = replyMessage.Encode();
+            var authResult = session.TakePendingAuthResult();
+            session.Send(authResult == null ? reply : ClientAuthResult.AppendTo(reply, authResult));
 
             //send update to everyone
             //Remove Client Radio Info

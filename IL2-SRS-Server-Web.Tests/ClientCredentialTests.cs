@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -461,21 +462,13 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
                 failures.Select(e => e.Payload.GetProperty("reason").GetString()));
             Assert.Equal("Hartmann", failures[2].Payload.GetProperty("credential").GetProperty("owner").GetString());
 
-            // The fifth failure in a minute blocks the address: even a valid token isn't checked now.
-            using (var fifth = await Open())
+            // Three failures don't lock anything: the valid token still gets in.
+            using (var good = await Connect(PilotGuid, "Pilot", 1, valid))
             {
-                await fifth.Send(Sync(PilotGuid, "Pilot", 1, "srsc_still_wrong"));
-                Assert.True(await fifth.IsClosed());
+                Assert.Equal("Kenway", Access.GetCredential(PilotGuid).Owner);
             }
 
-            using (var blocked = await Open())
-            {
-                await blocked.Send(Sync(PilotGuid, "Pilot", 1, valid));
-                Assert.True(await blocked.IsClosed());
-            }
-
-            Assert.Equal("too many failed attempts",
-                _events.Last(e => e.Type == "auth.client_credential_failed").Payload.GetProperty("reason").GetString());
+            await WaitFor(() => Client(PilotGuid) == null);
 
             // Clients without Auth are not affected.
             using var plain = await Connect(OtherGuid, "Plain", 1);
@@ -911,6 +904,240 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
             Assert.Contains(">instructor<", clients);
         }
 
+        [Fact]
+        public async Task AnAcceptedClientGetsItsAuthResultInTheSyncReply()
+        {
+            var token = Issue("Kenway", TestRoles.InstructorRole(), TestRoles.ObserverRole());
+
+            using var pilot = await Connect(PilotGuid, "Kenway FLAG", 1, token);
+
+            var result = pilot.SyncReply.GetProperty("AuthResult");
+            Assert.True(result.GetProperty("Accepted").GetBoolean());
+            Assert.Equal("Kenway", result.GetProperty("Owner").GetString());
+            var expires = DateTime.Parse(result.GetProperty("ExpiresAt").GetString(), CultureInfo.InvariantCulture,
+                DateTimeStyles.RoundtripKind);
+            Assert.Equal(DateTimeKind.Utc, expires.Kind);
+            Assert.Equal(Access.List().Single().ExpiresAtUtc, expires);
+            var roles = result.GetProperty("Roles").EnumerateArray().ToList();
+            Assert.Equal(new[] { "instructor", "observer" }, roles.Select(r => r.GetProperty("Id").GetString()));
+            Assert.Equal("Kenway", roles[0].GetProperty("Fields").GetProperty("squadron").GetString());
+            Assert.Equal("1", roles[0].GetProperty("Fields").GetProperty("coalition").GetString());
+            Assert.Empty(roles[1].GetProperty("Fields").EnumerateObject());
+            var flag = Assert.Single(result.GetProperty("Flags").EnumerateArray());
+            Assert.Equal("names", flag.GetProperty("Rule").GetString());
+            Assert.Equal("flagged name", flag.GetProperty("Reason").GetString());
+            // Only the reply to the registering SYNC has it, and it never holds the token.
+            Assert.DoesNotContain(pilot.Raw, line => line.Contains(token, StringComparison.Ordinal));
+            await pilot.Send(Sync(PilotGuid, "Kenway FLAG", 1, token));
+            Assert.DoesNotContain(await pilot.ReadAvailable(), m => m.TryGetProperty("AuthResult", out _));
+
+            // Without flags there is no Flags.
+            using var other = await Connect(OtherGuid, "Hartmann", 2, Issue("Hartmann", TestRoles.ObserverRole()));
+            Assert.False(other.SyncReply.GetProperty("AuthResult").TryGetProperty("Flags", out _));
+        }
+
+        [Fact]
+        public async Task ARefusedClientThatSentAuthIsToldWhy()
+        {
+            var valid = Issue("Kenway", TestRoles.InstructorRole());
+            var revoked = Issue("Hartmann", TestRoles.ObserverRole());
+            Access.Revoke(Access.List().Single(c => c.Owner == "Hartmann").Id, "admin");
+
+            // Every kind of bad token gets the same answer.
+            var invalid = new List<JsonElement>();
+            foreach (var bad in new[] { "srsc_nope_nope", "not a token", valid + "x", valid.Substring(0, valid.Length - 1) })
+            {
+                invalid.Add(await RefusedAtConnect(bad));
+            }
+
+            Assert.All(invalid, r => Assert.Equal(invalid[0].ToString(), r.ToString()));
+            Assert.False(invalid[0].GetProperty("Accepted").GetBoolean());
+            Assert.Equal("invalid", invalid[0].GetProperty("Reason").GetString());
+            Assert.False(string.IsNullOrWhiteSpace(invalid[0].GetProperty("Message").GetString()));
+
+            Assert.Equal("revoked", (await RefusedAtConnect(revoked)).GetProperty("Reason").GetString());
+
+            // A rule's refusal names the rule, gives its reason and the credential's roles.
+            var rule = await RefusedAtConnect(valid, "REFUSE Kenway");
+            Assert.Equal("rule", rule.GetProperty("Reason").GetString());
+            Assert.Equal("names", rule.GetProperty("Rule").GetString());
+            Assert.Equal("refused name", rule.GetProperty("Message").GetString());
+            var role = Assert.Single(rule.GetProperty("Roles").EnumerateArray());
+            Assert.Equal("instructor", role.GetProperty("Id").GetString());
+            Assert.Equal("Kenway", role.GetProperty("Fields").GetProperty("squadron").GetString());
+
+            using (var first = await Connect(PilotGuid, "Kenway", 1, valid))
+            {
+                Assert.Equal("in_use", (await RefusedAtConnect(valid, "Kenway too", OtherGuid)).GetProperty("Reason")
+                    .GetString());
+            }
+
+            await WaitFor(() => Client(PilotGuid) == null);
+            using (var connection = _app.Services.GetRequiredService<SrsDatabase>().Open())
+            using (var command = connection.CreateCommand())
+            {
+                command.CommandText = "UPDATE client_credentials SET expires_at = '2020-01-01T00:00:00.0000000Z';";
+                command.ExecuteNonQuery();
+            }
+
+            Access.Reload();
+            Assert.Equal("expired", (await RefusedAtConnect(valid)).GetProperty("Reason").GetString());
+        }
+
+        [Fact]
+        public async Task AClientThatSentAuthIsToldWhyItIsDisconnectedLater()
+        {
+            InstructorRule.Without = ClientAdmissionOutcome.Flag;
+            var revokedToken = Issue("Revoked", TestRoles.ObserverRole());
+            var expiringToken = Issue("Expiring", TestRoles.ObserverRole());
+            var renameToken = Issue("Renamer", TestRoles.ObserverRole());
+            var recheckToken = Issue("Rechecked", TestRoles.ObserverRole());
+
+            using var revoked = await Connect("CredentialTestRevoke01", "Revoked", 1, revokedToken);
+            Access.Revoke(Access.List().Single(c => c.Owner == "Revoked").Id, "admin");
+            Assert.Equal("revoked", (await DisconnectedWith(revoked)).GetProperty("Reason").GetString());
+
+            using var renamer = await Connect("CredentialTestRename01", "Renamer", 1, renameToken);
+            await renamer.Send(Update(0, "CredentialTestRename01", "REFUSE Renamer", 1));
+            var renamed = await DisconnectedWith(renamer);
+            Assert.Equal("rule", renamed.GetProperty("Reason").GetString());
+            Assert.Equal("names", renamed.GetProperty("Rule").GetString());
+            Assert.Equal("observer", Assert.Single(renamed.GetProperty("Roles").EnumerateArray()).GetProperty("Id").GetString());
+
+            using var rechecked = await Connect("CredentialTestCheck001", "INST Rechecked", 1, recheckToken);
+            InstructorRule.Without = ClientAdmissionOutcome.Refuse;
+            Access.RecheckAll("test setting changed");
+            var recheck = await DisconnectedWith(rechecked);
+            Assert.Equal("rule", recheck.GetProperty("Reason").GetString());
+            Assert.Equal("instructor names", recheck.GetProperty("Rule").GetString());
+            Assert.Equal("instructor name without the role", recheck.GetProperty("Message").GetString());
+
+            using var expiring = await Connect("CredentialTestExpire01", "Expiring", 1, expiringToken);
+            Access.CheckExpiry(DateTime.UtcNow.AddDays(31));
+            Assert.Equal("expired", (await DisconnectedWith(expiring)).GetProperty("Reason").GetString());
+
+            // A ban disconnects everyone at the address; only the client that sent Auth is told.
+            var banToken = Issue("Banned", TestRoles.ObserverRole());
+            using var plain = await Connect(OtherGuid, "Plain", 1);
+            using var banned = await Connect(PilotGuid, "Banned", 1, banToken);
+            Assert.NotNull(State.BanClient(PilotGuid, "test", "admin", null));
+            Assert.Equal("banned", (await DisconnectedWith(banned)).GetProperty("Reason").GetString());
+            Assert.True(await plain.IsClosed());
+            Assert.DoesNotContain(plain.Raw, line => line.Contains("AuthResult", StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public async Task AClientWithoutAuthGetsTheSameLinesAsBefore()
+        {
+            InstructorRule.Without = ClientAdmissionOutcome.Flag;
+            var token = Issue("Kenway", TestRoles.ObserverRole());
+            using var withAuth = await Connect(OtherGuid, "Kenway", 1, token);
+            using var pilot = await Connect(PilotGuid, "INST FLAG Pilot", 1);
+            await pilot.Send(Update(0, PilotGuid, "INST FLAG Pilot", 2));
+            await pilot.ReadAvailable();
+
+            // Its SYNC reply is exactly what NetworkMessage encodes, nothing added.
+            var reply = pilot.Raw.First(line => line.Contains("\"MsgType\":2", StringComparison.Ordinal));
+            Assert.Equal(Encode(reply), reply + "\n");
+            Assert.DoesNotContain(pilot.Raw, line => line.Contains("AuthResult", StringComparison.Ordinal));
+
+            // The client with Auth gets the same reply with AuthResult added at the end.
+            var authReply = withAuth.Raw.First(line => line.Contains("\"MsgType\":2", StringComparison.Ordinal));
+            var marker = authReply.IndexOf(",\"AuthResult\":", StringComparison.Ordinal);
+            Assert.True(marker > 0);
+            Assert.Equal(Encode(authReply), authReply.Substring(0, marker) + "}\n");
+
+            // Refused and disconnected without Auth: closed with nothing more, as before.
+            using (var refused = await Open())
+            {
+                await refused.Send(Sync(WatcherGuid, "REFUSE me", 1));
+                Assert.True(await refused.IsClosed());
+                Assert.Empty(refused.Raw);
+            }
+
+            InstructorRule.Without = ClientAdmissionOutcome.Refuse;
+            var before = pilot.Raw.Count;
+            Access.RecheckAll("test setting changed");
+            Assert.True(await pilot.IsClosed());
+            Assert.DoesNotContain(pilot.Raw.Skip(before), line => line.Contains("AuthResult", StringComparison.Ordinal) ||
+                                                                  line.Contains("\"MsgType\":5", StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public async Task FailuresLockOnlyTheCredentialTheyWereFor()
+        {
+            var kenway = Issue("Kenway", TestRoles.ObserverRole());
+            var hartmann = Issue("Hartmann", TestRoles.ObserverRole());
+
+            // Wrong secrets with Kenway's prefix: the fifth in a minute locks Kenway's credential.
+            for (var i = 0; i < ClientAccess.MaxCredentialFailures; i++)
+            {
+                Assert.Equal("invalid", (await RefusedAtConnect(kenway + "x")).GetProperty("Reason").GetString());
+            }
+
+            // Locked: even the right secret is refused for a minute.
+            Assert.Equal("locked", (await RefusedAtConnect(kenway)).GetProperty("Reason").GetString());
+            Assert.Equal("too many failed attempts",
+                _events.Last(e => e.Type == "auth.client_credential_failed").Payload.GetProperty("reason").GetString());
+
+            // Another credential from the same address, and clients without Auth, are not affected.
+            using var other = await Connect(OtherGuid, "Hartmann", 1, hartmann);
+            using var plain = await Connect(WatcherGuid, "Plain", 1);
+            Assert.Equal(2, State.GetClients().Count);
+        }
+
+        [Fact]
+        public async Task UnknownTokensFromOneAddressLockOnlyUnknownTokens()
+        {
+            var kenway = Issue("Kenway", TestRoles.ObserverRole());
+
+            for (var i = 0; i < ClientAccess.MaxAddressFailures - 1; i++)
+            {
+                Assert.Equal("invalid", (await RefusedAtConnect(i % 2 == 0 ? "srsc_typo" + i + "_x" : "garbage"))
+                    .GetProperty("Reason").GetString());
+            }
+
+            // Below the address limit nothing is locked; the next one locks the address for unknown tokens.
+            Assert.Equal("invalid", (await RefusedAtConnect("srsc_last_x")).GetProperty("Reason").GetString());
+            Assert.Equal("locked", (await RefusedAtConnect("srsc_more_x")).GetProperty("Reason").GetString());
+
+            // A real credential from the same address still gets in.
+            using var pilot = await Connect(PilotGuid, "Kenway", 1, kenway);
+            Assert.Equal("Kenway", Access.GetCredential(PilotGuid).Owner);
+        }
+
+        /// <summary>Connects with <paramref name="auth"/>, expects to be refused, and returns the AuthResult.</summary>
+        private async Task<JsonElement> RefusedAtConnect(string auth, string name = "Pilot", string guid = PilotGuid)
+        {
+            using var connection = await Open();
+            await connection.Send(Sync(guid, name, 1, auth));
+            Assert.True(await connection.IsClosed());
+            Assert.DoesNotContain(connection.Raw, line => line.Contains(auth, StringComparison.Ordinal));
+            var line = Assert.Single(connection.Raw);
+            var message = JsonDocument.Parse(line).RootElement;
+            Assert.Equal(5, message.GetProperty("MsgType").GetInt32());
+            Assert.Equal("IL2-SRS", message.GetProperty("ServerType").GetString());
+            Assert.False(message.TryGetProperty("Client", out _));
+            return message.GetProperty("AuthResult").Clone();
+        }
+
+        /// <summary>Waits for a connected client to be closed and returns the AuthResult of its last line.</summary>
+        private static async Task<JsonElement> DisconnectedWith(SrsConnection connection)
+        {
+            Assert.True(await connection.IsClosed());
+            var last = JsonDocument.Parse(connection.Raw.Last()).RootElement;
+            Assert.Equal(5, last.GetProperty("MsgType").GetInt32());
+            Assert.Single(connection.Raw, line => line.Contains("AuthResult", StringComparison.Ordinal) &&
+                                                  !line.Contains("\"MsgType\":2", StringComparison.Ordinal));
+            var result = last.GetProperty("AuthResult").Clone();
+            Assert.False(result.GetProperty("Accepted").GetBoolean());
+            return result;
+        }
+
+        /// <summary>A line as the server's own NetworkMessage encodes it, without anything it doesn't know.</summary>
+        private static string Encode(string line) =>
+            Newtonsoft.Json.JsonConvert.DeserializeObject<NetworkMessage>(line).Encode();
+
         private string Issue(string owner, params ClientRole[] roles)
         {
             var result = Access.Issue(owner, TimeSpan.FromDays(30), null, roles, "admin");
@@ -969,6 +1196,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
                 message = await connection.Read(TimeSpan.FromSeconds(5));
             } while (message.GetProperty("MsgType").GetInt32() != 2);
 
+            connection.SyncReply = message;
             await WaitFor(() => State.GetClients().Any(c => c.ClientGuid == guid));
             return connection;
         }
@@ -1022,8 +1250,19 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
                 }
 
                 _pending = null;
+                if (line != null)
+                {
+                    Raw.Add(line);
+                }
+
                 return (true, line);
             }
+
+            /// <summary>Every line read, as the server sent it.</summary>
+            public List<string> Raw { get; } = new List<string>();
+
+            /// <summary>The SYNC reply <see cref="Connect"/> waited for.</summary>
+            public JsonElement SyncReply { get; set; }
 
             public async Task<JsonElement> Read(TimeSpan wait)
             {
