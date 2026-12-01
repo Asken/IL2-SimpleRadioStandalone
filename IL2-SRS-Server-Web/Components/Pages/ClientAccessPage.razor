@@ -134,7 +134,8 @@ else
                                     }
                                     @if (role.Fields.Count > 0)
                                     {
-                                        <span class="muted">@DescribeFields(definition, role)</span>
+                                        @* On a line of their own, under the role's name. *@
+                                        <div class="muted">@DescribeFields(definition, role)</div>
                                     }
                                 </div>
                             }
