@@ -23,9 +23,10 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Plugins
 
         /// <summary>
         /// Registers the plugin's services: hosted services, event types (<see cref="EventTypeExtensions.AddEventTypes"/>),
-        /// navigation links and stylesheets (<see cref="AdminExtensions"/>). Routable components in the plugin's
+        /// navigation links and stylesheets (<see cref="AdminExtensions"/>), client roles and admission rules
+        /// (<see cref="ClientRoleExtensions"/>). Routable components in the plugin's
         /// assembly become admin pages. Server services (<see cref="Events.IEventBus"/>, <see cref="IServerInfo"/>,
-        /// <see cref="IAdminActor"/>, ...) can be injected.
+        /// <see cref="IAdminActor"/>, <see cref="IClientRoles"/>, ...) can be injected.
         /// </summary>
         void ConfigureServices(PluginContext context, IServiceCollection services);
 
