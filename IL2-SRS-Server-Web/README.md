@@ -119,9 +119,12 @@ Use `-Suffix '' -Channel latest` for a release. The repository category can only
 ### Notes
 
 - Publish the SRS port for **both TCP and UDP**. If you change it with `SRS_SERVER_PORT`, change the published ports too.
-- The admin UI is plain HTTP on port 8080. Keep it on localhost, or put a reverse proxy with HTTPS
-  (Caddy, Traefik, nginx) in front before exposing it. Set `SRS_TRUSTED_PROXIES` to the proxy's address or network,
-  so login limits and the event log use the browser's address and the login cookie is marked secure.
+- The admin UI is plain HTTP on port 8080. Keep it on localhost and reach it remotely through a tunnel
+  (e.g. Cloudflare Tunnel or Tailscale), not by publishing the port: apart from a limit of 10 login attempts a minute
+  per address, the server has no rate limiting, DDoS protection or two-factor login. See
+  [Reach the admin UI remotely](https://srsforil2.com/server-admin/web-server/#reach-the-admin-ui-remotely). When the
+  tunnel or a reverse proxy runs in another container or on another machine, set `SRS_TRUSTED_PROXIES` to its address
+  or network, so login limits and the event log use the browser's address and the login cookie is marked secure.
 - To run several servers, run several containers with their own volume and ports.
 - The image has a health check: `docker ps` shows the container as `healthy` while both SRS listeners
   are running, and `unhealthy` if one fails or an admin stops the server from the UI. The same check is
@@ -265,6 +268,9 @@ With several trigger events, `event.type` tells them apart:
   timeouts are temporary failures (retried if the integration retries), other responses fail the run.
 
 Templates run sandboxed: no includes, loops and recursion are limited and a template stops after 2 seconds.
+
+A run a restart interrupts runs again without using up a retry. If a second restart interrupts it, it fails
+instead, so a run that stops the server can't run on every start; **Run again** retries it.
 
 ## Plugins
 

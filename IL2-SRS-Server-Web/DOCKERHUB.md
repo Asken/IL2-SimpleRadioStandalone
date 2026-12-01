@@ -23,6 +23,8 @@ Open http://localhost:8080 and log in with the admin password. Clients connect t
 - Admin UI: server health, connected clients (mute, kick, ban), settings, channel names, bans with reason and expiry, event log, API keys.
 - Settings, bans, event log and API keys stored in SQLite in the `/data` volume.
 - Any setting can be fixed with an `SRS_<SETTING>` environment variable; it is then locked in the UI.
+- Integrations: post to Discord or send an HTTP request when an event happens, e.g. a pilot joins or the server stops.
+- Plugins add pages, API endpoints and event handling; put them in `/data/plugins`.
 - REST API under `/api/v1` with read and write API keys, an OpenAPI document and an interactive API reference at `/scalar`.
 - An existing `server.cfg` and `banned.txt` in `/data` are imported on first start.
 - Alpine-based, runs as a non-root user, built-in health check, no telemetry.
@@ -32,7 +34,7 @@ Open http://localhost:8080 and log in with the admin password. Clients connect t
 | | |
 | --- | --- |
 | `6002/tcp`, `6002/udp` | SRS clients (control and voice). Publish both. |
-| `8080/tcp` | Admin UI and API, plain HTTP. Keep it on localhost or put a reverse proxy with HTTPS in front. |
+| `8080/tcp` | Admin UI and API, plain HTTP. Keep it on localhost and reach it remotely through a tunnel (e.g. Cloudflare Tunnel or Tailscale): the server has no rate limiting or DDoS protection beyond a login limit. See [Reach the admin UI remotely](https://srsforil2.com/server-admin/web-server/#reach-the-admin-ui-remotely). |
 | `/data` | Database, logs and login keys. Use a named volume. |
 
 ## Configuration
@@ -47,11 +49,12 @@ Open http://localhost:8080 and log in with the admin password. Clients connect t
 | `SRS_<SETTING>` | – | Fix any server setting, e.g. `SRS_COALITION_AUDIO_SECURITY=true`. |
 | `SRS_EVENT_RETENTION_DAYS` | `30` | Keep events for this many days. |
 | `SRS_EVENT_MAX_ROWS` | `100000` | Keep at most this many events. |
+| `SRS_TRUSTED_PROXIES` | – | Address or network of a tunnel or reverse proxy in another container, e.g. `172.18.0.0/16`. |
 
 ## Tags
 
 - `preview`: the latest preview build.
-- `<version>-preview`: a specific preview build, e.g. `1.0.4.12-preview`.
+- `<version>-preview`: a specific preview build, e.g. `1.0.5.1-preview`.
 
 Images are `linux/amd64`.
 
