@@ -9,7 +9,8 @@ been proven in production.
 
 What it adds over the WPF server:
 
-- Admin UI in the browser: health, clients (mute, kick, ban), settings, channel names, bans, event log and API keys.
+- Admin UI in the browser: health, clients (mute, kick, ban), settings, channel names, bans, event log, client access
+  and API keys.
   Times are shown in each viewer's own time zone; the **Desktop / Light / Dark / IL-2 SRS** button in the
   top bar switches the theme (Desktop follows the system setting; IL-2 SRS matches the client's grey
   equipment panels) and is remembered per browser.
@@ -18,6 +19,12 @@ What it adds over the WPF server:
 - Live event log of logins, admin actions, server start/stop, client connections, name and coalition changes and
   radio retuning. Every event has a type (e.g. `client.connected`) and a JSON payload; automatic retention.
 - Plugins add pages, API endpoints and event handling without changing the server. See [Plugins](#plugins).
+- Client credentials on the **Client Access** page: tokens that give an SRS client roles defined by plugins, which
+  the client sends as `Auth` in its first message. Plugin rules can allow, flag or refuse a client by its roles.
+  Clients without a credential connect as before. See
+  [Client credentials](https://srsforil2.com/server-admin/web-server/client-credentials/).
+- A client id belongs to the connection that registered it: other connections can't change that client, take its
+  id from another address, or send or receive its voice.
 - Integrations (a plugin, included in the image and the Windows build): run an action when an event happens, optionally only when the
   event data matches conditions (for example only Red pilots). Runs are queued, kept across restarts, retried if
   configured and listed under **Runs** on the Integrations page. Built-in actions: **Post to Discord** (webhook, plain message or
@@ -188,6 +195,10 @@ other keys.
 | `POST /api/v1/clients/{guid}/kick` | write | Disconnect a client |
 | `POST /api/v1/clients/{guid}/ban` | write | Ban and disconnect; body `{ "reason": "...", "durationMinutes": 60 }` |
 | `POST /api/v1/clients/{guid}/mute`, `/unmute` | write | Server-side mute |
+| `GET /api/v1/client-roles` | read | Client roles the loaded plugins define, with their fields |
+| `GET /api/v1/client-credentials?role=`, `GET /api/v1/client-credentials/{id}` | read | Client credentials, never the token |
+| `POST /api/v1/client-credentials` | write | Issue a credential; body `{ "owner": "...", "durationMinutes": 43200, "note": null, "roles": [{ "id": "instructor", "fields": { "squadron": "Kenway" } }] }`. The token is in this response only |
+| `PUT /api/v1/client-credentials/{id}/roles`, `DELETE /api/v1/client-credentials/{id}` | write | Replace a credential's roles; revoke it and disconnect its client |
 | `GET /api/v1/settings` | read | All settings, with source and lock state |
 | `PUT /api/v1/settings/{key}` | write | Change a setting; body `{ "value": "true" }` |
 | `GET`, `PUT /api/v1/channel-names` | read, write | Shared channel names; `PUT` body `{ "channelNames": { "1": "Ops" } }` |
@@ -291,6 +302,11 @@ Routable components (`@page`) in the plugin become admin pages; `LiveComponentBa
 `IEventBus`, `IEventTypeRegistry`, `IServerInfo`, `IAdminActor` and `AuditRetention`, and keep their own SQLite
 database with `SqliteDatabase`. Event handlers run on the thread that publishes the event: queue the event and
 return. Plugins are built against the SDK's major version; the server refuses plugins built for another one.
+
+A plugin can define client roles with `services.AddClientRoles(...)` (an id, a name and the fields the role needs),
+which admins then give to client credentials on **Client Access**. `services.AddClientAdmissionRule<T>()` adds an
+`IClientAdmissionRule` that allows, flags or refuses a client when it connects or changes its name or coalition, and
+`IClientRoles` tells which roles a connected client has. Rules run while the client waits: answer from memory.
 
 A host can also compile plugins in: reference this project and call `Program.Run(args, builder =>
 builder.AddServerPlugin(new MyPlugin()))` from its own `Main`.

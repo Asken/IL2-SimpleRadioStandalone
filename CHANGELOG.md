@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- Web server: **Client Access** issues client credentials: tokens that give an SRS client roles, such as an instructor with a squadron and a coalition. Roles and the rules that use them come from plugins. A client sends its token as `Auth` in its first message and gets an `AuthResult` back: its roles when accepted, or why it was refused or disconnected. Clients without a token, such as the stock client, connect exactly as before. Revoking a credential, or its expiry, disconnects its client. Five wrong tokens for a credential in a minute lock it for a minute; 30 unknown tokens from one address in a minute lock that address for unknown tokens only. The **Clients** page shows each client's credential and roles, and the REST API adds `/api/v1/client-credentials` and `/api/v1/client-roles`.
+- Web server: plugins built against `IL2-SRS-Server-Abstractions` 1.1.0 can define client roles (`AddClientRoles`), add admission rules that allow, flag or refuse a client (`AddClientAdmissionRule`), and look up a connected client's roles (`IClientRoles`).
+
 ### Fixed
 
 - Web server: a client can only change itself. Before, any connection could rename another client or change its coalition or radios by naming its id, and anyone could send or receive voice as another client from anywhere. Now updates for another client's id are dropped, an id that is already connected is refused from another address, and voice and UDP pings for an id are only accepted from the address of the client that connected with it. A client that reconnects from the same address takes its id over and the old connection is closed. Banned addresses are kept off voice too.

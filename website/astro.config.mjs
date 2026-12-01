@@ -62,6 +62,7 @@ export default defineConfig({
 							items: [
 								{ label: 'Docker and Windows service', slug: 'server-admin/web-server' },
 								{ label: 'Integrations', slug: 'server-admin/web-server/integrations' },
+								{ label: 'Client credentials', slug: 'server-admin/web-server/client-credentials' },
 							],
 						},
 						{ label: 'Configuration reference', slug: 'server-admin/configuration-reference' },
