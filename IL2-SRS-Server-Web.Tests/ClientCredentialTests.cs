@@ -1,0 +1,1082 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Json;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Ciribob.IL2.SimpleRadio.Standalone.Common.Network;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Access;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Api;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Audit;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Data;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Events;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Hosting;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Network;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Plugins;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
+{
+    /// <summary>Roles the credential tests define, like a plugin would.</summary>
+    internal static class TestRoles
+    {
+        public static readonly ClientRoleDefinition Instructor = new("instructor", "Instructor",
+            "Talks to pilots as an instructor.",
+            new ClientRoleField("squadron", "Squadron")
+            {
+                MaxLength = 12,
+                Validator = value => value.All(char.IsLetter) ? null : "Squadron can only have letters."
+            },
+            new ClientRoleField("coalition", "Coalition", ClientRoleFieldKind.Coalition),
+            new ClientRoleField("callsign", "Callsign") { Required = false });
+
+        public static readonly ClientRoleDefinition Observer = new("observer", "Observer", "Watches.");
+
+        public static ClientRole InstructorRole(string squadron = "Kenway", string coalition = "1") =>
+            new("instructor", new Dictionary<string, string> { ["squadron"] = squadron, ["coalition"] = coalition });
+
+        public static ClientRole ObserverRole() => new("observer", null);
+    }
+
+    /// <summary>Refuses names starting with REFUSE, flags names containing FLAG, throws on THROW.</summary>
+    internal sealed class NameRule : IClientAdmissionRule
+    {
+        public string Name => "names";
+
+        public ClientAdmissionDecision Evaluate(ClientAdmissionContext context)
+        {
+            if (context.Name.StartsWith("REFUSE", StringComparison.Ordinal))
+            {
+                return ClientAdmissionDecision.Refuse("refused name");
+            }
+
+            if (context.Name.Contains("THROW", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("rule bug");
+            }
+
+            return context.Name.Contains("FLAG", StringComparison.Ordinal)
+                ? ClientAdmissionDecision.Flag("flagged name")
+                : ClientAdmissionDecision.Allow;
+        }
+    }
+
+    /// <summary>
+    /// A name starting with INST needs the instructor role; without it the rule answers <see cref="Without"/>,
+    /// which a test changes the way a plugin setting would (then asks for a recheck).
+    /// </summary>
+    internal sealed class InstructorNameRule : IClientAdmissionRule
+    {
+        public string Name => "instructor names";
+
+        public ClientAdmissionOutcome Without { get; set; } = ClientAdmissionOutcome.Refuse;
+
+        public ConcurrentQueue<ClientAdmissionContext> Seen { get; } = new ConcurrentQueue<ClientAdmissionContext>();
+
+        public ClientAdmissionDecision Evaluate(ClientAdmissionContext context)
+        {
+            Seen.Enqueue(context);
+            if (!context.Name.StartsWith("INST", StringComparison.Ordinal) || context.FindRole("instructor") != null)
+            {
+                return ClientAdmissionDecision.Allow;
+            }
+
+            return Without switch
+            {
+                ClientAdmissionOutcome.Refuse => ClientAdmissionDecision.Refuse("instructor name without the role"),
+                ClientAdmissionOutcome.Flag => ClientAdmissionDecision.Flag("instructor name without the role"),
+                _ => ClientAdmissionDecision.Allow
+            };
+        }
+    }
+
+    public class ClientCredentialStoreTests : IDisposable
+    {
+        private readonly TempDirectory _temp = new TempDirectory();
+        private readonly SrsDatabase _database;
+        private readonly ServerEvents _events = new ServerEvents();
+        private readonly List<SrsEvent> _published = new List<SrsEvent>();
+        private readonly List<ClientAccess> _accesses = new List<ClientAccess>();
+
+        public ClientCredentialStoreTests()
+        {
+            _database = _temp.CreateDatabase();
+            _events.EventPublished += e => _published.Add(e);
+        }
+
+        public void Dispose()
+        {
+            foreach (var access in _accesses)
+            {
+                access.Dispose();
+            }
+
+            _temp.Dispose();
+        }
+
+        private ClientAccess Access(params ClientRoleDefinition[] roles)
+        {
+            var access = new ClientAccess(new ClientCredentialStore(_database), _events,
+                new[] { new ClientRoleRegistration(roles) }, new ServiceCollection().BuildServiceProvider());
+            _accesses.Add(access);
+            return access;
+        }
+
+        [Fact]
+        public void IssuesATokenShownOnceAndStoresOnlyItsHash()
+        {
+            var access = Access(TestRoles.Instructor, TestRoles.Observer);
+
+            var result = access.Issue("  Kenway ", TimeSpan.FromDays(30), " Tuesday ops ",
+                new[] { TestRoles.InstructorRole(coalition: "axis") }, "admin");
+
+            Assert.Equal(ClientCredentialOutcome.Done, result.Outcome);
+            Assert.StartsWith("srsc_" + result.Credential.Prefix + "_", result.Token);
+            Assert.Equal("Kenway", result.Credential.Owner);
+            Assert.Equal("Tuesday ops", result.Credential.Note);
+            Assert.Equal("admin", result.Credential.CreatedBy);
+            var role = Assert.Single(result.Credential.Roles);
+            Assert.Equal("2", role.Get("coalition"));
+            Assert.Null(role.Get("callsign"));
+            Assert.InRange(result.Credential.ExpiresAtUtc, DateTime.UtcNow.AddDays(29.9), DateTime.UtcNow.AddDays(30));
+
+            // Read back by a new instance: the token is nowhere, only its hash.
+            var listed = Assert.Single(Access(TestRoles.Instructor).List());
+            Assert.Equal(result.Credential.Id, listed.Id);
+            Assert.Equal("Kenway", listed.Roles.Single().Get("squadron"));
+            using var connection = _database.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT owner, prefix, note, hex(token_hash) FROM client_credentials;";
+            using var reader = command.ExecuteReader();
+            Assert.True(reader.Read());
+            Assert.Equal(Convert.ToHexString(ClientCredentialStore.Hash(result.Token)), reader.GetString(3));
+            var secret = result.Token.Substring(result.Token.LastIndexOf('_') + 1);
+            for (var i = 0; i < 3; i++)
+            {
+                Assert.DoesNotContain(secret, reader.GetString(i));
+            }
+
+            var issued = Assert.Single(_published, e => e.Type == "admin.client_credential_issued");
+            Assert.DoesNotContain(secret, issued.Message + issued.Payload.GetRawText());
+        }
+
+        [Theory]
+        [InlineData("", 30 * 24, null, "owner", "Enter who the credential is for.")]
+        [InlineData("Kenway", 0, null, "durationMinutes", "The credential must expire in 1 hour to 365 days.")]
+        [InlineData("Kenway", 366 * 24, null, "durationMinutes", "The credential must expire in 1 hour to 365 days.")]
+        [InlineData("Kenway", 24, "x", "note", null)]
+        public void ChecksOwnerExpiryAndNote(string owner, int hours, string note, string key, string message)
+        {
+            var access = Access(TestRoles.Observer);
+            if (note != null)
+            {
+                note = new string('n', ClientAccess.MaxNoteLength + 1);
+                message = "The note can be at most 200 characters.";
+            }
+
+            var result = access.Issue(owner, TimeSpan.FromHours(hours), note, new[] { TestRoles.ObserverRole() }, "admin");
+
+            Assert.Equal(ClientCredentialOutcome.Invalid, result.Outcome);
+            Assert.Equal(message, result.Errors[key]);
+            Assert.Null(result.Token);
+            Assert.Empty(access.List());
+        }
+
+        [Fact]
+        public void AcceptsExpiriesFromAnHourToAYear()
+        {
+            var access = Access(TestRoles.Observer);
+            Assert.Equal(ClientCredentialOutcome.Done,
+                access.Issue("a", TimeSpan.FromHours(1), null, new[] { TestRoles.ObserverRole() }, "admin").Outcome);
+            Assert.Equal(ClientCredentialOutcome.Done,
+                access.Issue("b", TimeSpan.FromDays(365), null, new[] { TestRoles.ObserverRole() }, "admin").Outcome);
+            Assert.Equal("The owner can be at most 64 characters.", ClientAccess.ValidateOwner(new string('o', 65)));
+        }
+
+        [Theory]
+        [InlineData("", "1", "roles.instructor.squadron", "Enter Squadron.")]
+        [InlineData("Kenwaykenwayk", "1", "roles.instructor.squadron", "Squadron can be at most 12 characters.")]
+        [InlineData("Ken way", "1", "roles.instructor.squadron", "Squadron can only have letters.")]
+        [InlineData("Kenway", "3", "roles.instructor.coalition", "Coalition must be Allies or Axis.")]
+        [InlineData("Kenway", "", "roles.instructor.coalition", "Enter Coalition.")]
+        public void ChecksRoleFieldsAgainstTheRole(string squadron, string coalition, string key, string message)
+        {
+            var access = Access(TestRoles.Instructor);
+
+            var result = access.Issue("Kenway", TimeSpan.FromDays(1), null,
+                new[] { TestRoles.InstructorRole(squadron, coalition) }, "admin");
+
+            Assert.Equal(ClientCredentialOutcome.Invalid, result.Outcome);
+            Assert.Equal(message, result.Errors[key]);
+            Assert.Empty(access.List());
+        }
+
+        [Fact]
+        public void RefusesUnknownRolesFieldsAndCredentialsWithoutRoles()
+        {
+            var access = Access(TestRoles.Instructor);
+
+            var unknown = access.Issue("Kenway", TimeSpan.FromDays(1), null,
+                new[] { new ClientRole("marshal", null) }, "admin");
+            Assert.Equal("Unknown role marshal.", unknown.Errors["roles"]);
+
+            var field = access.Issue("Kenway", TimeSpan.FromDays(1), null, new[]
+            {
+                new ClientRole("instructor", new Dictionary<string, string>
+                {
+                    ["squadron"] = "Kenway", ["coalition"] = "1", ["rank"] = "Major"
+                })
+            }, "admin");
+            Assert.Equal("Instructor has no field rank.", field.Errors["roles.instructor.rank"]);
+
+            var none = access.Issue("Kenway", TimeSpan.FromDays(1), null, Array.Empty<ClientRole>(), "admin");
+            Assert.Equal("Choose at least one role.", none.Errors["roles"]);
+            Assert.Empty(access.List());
+        }
+
+        [Fact]
+        public void KeepsARoleWhosePluginIsNotLoadedButDoesNotAddOne()
+        {
+            var issued = Access(TestRoles.Instructor, TestRoles.Observer).Issue("Kenway", TimeSpan.FromDays(1), null,
+                new[] { TestRoles.InstructorRole(), TestRoles.ObserverRole() }, "admin");
+
+            // The instructor role's plugin is gone.
+            var access = Access(TestRoles.Observer);
+            Assert.Null(access.FindDefinition("instructor"));
+            Assert.Equal(2, access.Find(issued.Credential.Id).Roles.Count);
+
+            var kept = access.SetRoles(issued.Credential.Id,
+                new[] { new ClientRole("instructor", null), TestRoles.ObserverRole() }, "admin");
+            Assert.Equal(ClientCredentialOutcome.Done, kept.Outcome);
+            Assert.Equal("Kenway", kept.Credential.Roles.Single(r => r.Id == "instructor").Get("squadron"));
+
+            var added = access.SetRoles(issued.Credential.Id,
+                new[] { TestRoles.ObserverRole(), new ClientRole("marshal", null) }, "admin");
+            Assert.Equal(ClientCredentialOutcome.Invalid, added.Outcome);
+            Assert.Equal("Unknown role marshal.", added.Errors["roles"]);
+
+            var dropped = access.SetRoles(issued.Credential.Id, new[] { TestRoles.ObserverRole() }, "admin");
+            Assert.Equal("observer", Assert.Single(dropped.Credential.Roles).Id);
+            Assert.Contains(_published, e => e.Type == "admin.client_credential_roles_changed");
+        }
+
+        [Fact]
+        public void RevokesOnce()
+        {
+            var access = Access(TestRoles.Observer);
+            var issued = access.Issue("Kenway", TimeSpan.FromDays(1), null, new[] { TestRoles.ObserverRole() }, "admin");
+
+            var revoked = access.Revoke(issued.Credential.Id, "api:writer");
+            Assert.Equal(ClientCredentialOutcome.Done, revoked.Outcome);
+            Assert.True(revoked.Credential.IsRevoked);
+            Assert.Equal("api:writer", revoked.Credential.RevokedBy);
+            Assert.Equal("revoked", revoked.Credential.Status(DateTime.UtcNow));
+
+            Assert.Equal(ClientCredentialOutcome.Revoked, access.Revoke(issued.Credential.Id, "admin").Outcome);
+            Assert.Equal(ClientCredentialOutcome.Revoked,
+                access.SetRoles(issued.Credential.Id, new[] { TestRoles.ObserverRole() }, "admin").Outcome);
+            Assert.Equal(ClientCredentialOutcome.NotFound, access.Revoke(999, "admin").Outcome);
+            Assert.Single(_published, e => e.Type == "admin.client_credential_revoked");
+        }
+
+        [Fact]
+        public void ACredentialExpires()
+        {
+            var access = Access(TestRoles.Observer);
+            var issued = access.Issue("Kenway", TimeSpan.FromHours(2), null, new[] { TestRoles.ObserverRole() }, "admin");
+
+            Assert.True(issued.Credential.IsActive(DateTime.UtcNow));
+            Assert.False(issued.Credential.IsActive(DateTime.UtcNow.AddHours(2)));
+            Assert.Equal("expired", issued.Credential.Status(DateTime.UtcNow.AddHours(3)));
+        }
+
+        [Fact]
+        public void RoleIdsFollowThePluginIdPattern()
+        {
+            Assert.Throws<ArgumentException>(() => new ClientRoleDefinition("MARSHAL", "Marshal", null));
+            Assert.Throws<ArgumentException>(() => new ClientRoleDefinition("-marshal", "Marshal", null));
+            Assert.Throws<ArgumentException>(() => new ClientRoleDefinition("marshal", "Marshal", null,
+                new ClientRoleField("a", "A"), new ClientRoleField("a", "B")));
+            Assert.Equal("marshal-2", new ClientRoleDefinition("marshal-2", "Marshal", null).Id);
+        }
+
+        [Theory]
+        [InlineData("{\"Auth\":\"srsc_a_b\",\"MsgType\":2}", "srsc_a_b")]
+        [InlineData("{\"MsgType\":2,\"Client\":{\"Auth\":\"nested\"},\"Auth\":\"top\"}", "top")]
+        [InlineData("{\"MsgType\":2,\"Client\":{\"Auth\":\"nested\"}}", null)]
+        [InlineData("{\"Auth\":5}", null)]
+        [InlineData("{\"Auth\":", null)]
+        public void ReadsOnlyTheTopLevelAuthString(string json, string expected)
+        {
+            Assert.Equal(expected, SRSClientSession.ReadAuth(json));
+        }
+
+        [Fact]
+        public void BlanksCredentialsInLoggedText()
+        {
+            var line = "{\"Auth\":\"srsc_abcd_secretsecret\",\"MsgType\":2,\"Client\":{\"Name\":\"x\"";
+            var redacted = SRSClientSession.Redact(line);
+            Assert.DoesNotContain("secretsecret", redacted);
+            Assert.Contains("\"Auth\":\"(redacted)\"", redacted);
+            Assert.DoesNotContain("secret", SRSClientSession.Redact("Error converting value srsc_ab-x_secret to type"));
+        }
+    }
+
+    /// <summary>
+    /// The real server with two roles and a rule (as a plugin would add them), and raw SRS clients: credentials
+    /// on connect, refusals before anyone hears of the client, revoking, expiry and the API.
+    /// </summary>
+    [Collection(ServerCollection.Name)]
+    public class ClientCredentialServerTests : IAsyncLifetime
+    {
+        private const string PilotGuid = "CredentialTestPilot001";
+        private const string OtherGuid = "CredentialTestOther001";
+        private const string WatcherGuid = "CredentialTestWatch001";
+
+        private readonly TempDirectory _data = new TempDirectory();
+        private readonly ConcurrentQueue<SrsEvent> _events = new ConcurrentQueue<SrsEvent>();
+        private readonly ConcurrentQueue<ClientRolesChange> _roleChanges = new ConcurrentQueue<ClientRolesChange>();
+        private WebApplication _app;
+        private HttpClient _http;
+        private string _writeKey;
+        private int _srsPort;
+
+        private ServerState State => _app.Services.GetRequiredService<ServerState>();
+        private ClientAccess Access => _app.Services.GetRequiredService<ClientAccess>();
+        private InstructorNameRule InstructorRule => _app.Services.GetRequiredService<InstructorNameRule>();
+
+        public async ValueTask InitializeAsync()
+        {
+            _srsPort = ServerEndToEndTests.FindFreePort();
+            ServerPaths.UseDataDirectory(_data.Path);
+            _app = Program.BuildApp(StartupArguments.Parse(new[]
+            {
+                "--urls=http://127.0.0.1:0",
+                "--SRS_ADMIN_PASSWORD=correct-horse",
+                "--SRS_SERVER_PORT=" + _srsPort
+            }), builder =>
+            {
+                builder.Services.AddClientRoles(TestRoles.Instructor, TestRoles.Observer);
+                builder.Services.AddClientAdmissionRule<NameRule>();
+                builder.Services.AddClientAdmissionRule<InstructorNameRule>();
+            });
+            await _app.StartAsync(TestContext.Current.CancellationToken);
+            _app.Services.GetRequiredService<ServerEvents>().EventPublished += e => _events.Enqueue(e);
+            _app.Services.GetRequiredService<IClientRoles>().RolesChanged += c => _roleChanges.Enqueue(c);
+
+            _writeKey = _app.Services.GetRequiredService<ApiKeyStore>().Create("writer", ApiScope.Write).Key;
+            _http = new HttpClient
+            {
+                BaseAddress = new Uri(_app.Services.GetRequiredService<IServer>().Features
+                    .Get<IServerAddressesFeature>().Addresses.First())
+            };
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _http?.Dispose();
+            if (_app != null)
+            {
+                await _app.StopAsync();
+                await _app.DisposeAsync();
+            }
+
+            _data.Dispose();
+        }
+
+        [Fact]
+        public async Task AValidCredentialGivesTheClientItsRoles()
+        {
+            var token = Issue("Kenway", TestRoles.InstructorRole(), TestRoles.ObserverRole());
+
+            using var pilot = await Connect(PilotGuid, "Kenway", 1, token);
+
+            var roles = _app.Services.GetRequiredService<IClientRoles>();
+            Assert.Equal(new[] { "instructor", "observer" }, roles.GetRoles(PilotGuid).Select(r => r.Id));
+            Assert.Equal("Kenway", roles.GetRoles(PilotGuid)[0].Get("squadron"));
+            Assert.Equal("Kenway", roles.GetCredential(PilotGuid).Owner);
+            Assert.Empty(roles.GetRoles(OtherGuid));
+            var change = Assert.Single(_roleChanges);
+            Assert.Equal(ClientRolesChangeReason.Connected, change.Reason);
+            Assert.Equal(PilotGuid, change.ClientGuid);
+
+            var client = (await Get("/api/v1/clients")).EnumerateArray().Single();
+            Assert.Equal("Kenway", client.GetProperty("credentialOwner").GetString());
+            Assert.Equal(new[] { "instructor", "observer" },
+                client.GetProperty("roles").EnumerateArray().Select(r => r.GetString()));
+
+            var authenticated = Assert.Single(_events, e => e.Type == "client.authenticated");
+            Assert.Equal(PilotGuid, authenticated.ClientGuid);
+            Assert.Equal("Kenway", authenticated.Payload.GetProperty("credential").GetProperty("owner").GetString());
+            Assert.Equal(new[] { "instructor", "observer" }, authenticated.Payload.GetProperty("credential")
+                .GetProperty("roles").EnumerateArray().Select(r => r.GetString()));
+
+            // Last used is written later, off the sync path.
+            Assert.Null(Access.List().Single().LastUsedAtUtc);
+            Access.FlushLastUsed(DateTime.UtcNow);
+            Assert.NotNull(Access.List().Single().LastUsedAtUtc);
+        }
+
+        [Fact]
+        public async Task ClientsWithoutAuthHaveNoRoles()
+        {
+            Issue("Kenway", TestRoles.ObserverRole());
+            using var pilot = await Connect(PilotGuid, "Pilot", 1);
+
+            var client = (await Get("/api/v1/clients")).EnumerateArray().Single();
+            Assert.Equal(JsonValueKind.Null, client.GetProperty("credentialOwner").ValueKind);
+            Assert.Empty(client.GetProperty("roles").EnumerateArray());
+            Assert.DoesNotContain(_events, e => e.Type == "client.authenticated");
+            Assert.Empty(_roleChanges);
+        }
+
+        [Fact]
+        public async Task ABadCredentialIsRefusedAndRepeatedFailuresAreRateLimited()
+        {
+            var valid = Issue("Kenway", TestRoles.ObserverRole());
+            var revoked = Issue("Hartmann", TestRoles.ObserverRole());
+            Access.Revoke(Access.List().Single(c => c.Owner == "Hartmann").Id, "admin");
+
+            foreach (var bad in new[] { "srsc_nope_nope", "not a token", revoked, valid + "x" })
+            {
+                using var connection = await Open();
+                await connection.Send(Sync(PilotGuid, "Pilot", 1, bad));
+                Assert.True(await connection.IsClosed());
+                Assert.DoesNotContain(await connection.ReadAvailable(), m => m.GetProperty("MsgType").GetInt32() == 2);
+            }
+
+            Assert.Empty(State.GetClients());
+            var failures = _events.Where(e => e.Type == "auth.client_credential_failed").ToList();
+            Assert.Equal(new[] { "unknown credential", "unknown credential", "credential revoked", "unknown credential" },
+                failures.Select(e => e.Payload.GetProperty("reason").GetString()));
+            Assert.Equal("Hartmann", failures[2].Payload.GetProperty("credential").GetProperty("owner").GetString());
+
+            // The fifth failure in a minute blocks the address: even a valid token isn't checked now.
+            using (var fifth = await Open())
+            {
+                await fifth.Send(Sync(PilotGuid, "Pilot", 1, "srsc_still_wrong"));
+                Assert.True(await fifth.IsClosed());
+            }
+
+            using (var blocked = await Open())
+            {
+                await blocked.Send(Sync(PilotGuid, "Pilot", 1, valid));
+                Assert.True(await blocked.IsClosed());
+            }
+
+            Assert.Equal("too many failed attempts",
+                _events.Last(e => e.Type == "auth.client_credential_failed").Payload.GetProperty("reason").GetString());
+
+            // Clients without Auth are not affected.
+            using var plain = await Connect(OtherGuid, "Plain", 1);
+            Assert.Single(State.GetClients());
+        }
+
+        [Fact]
+        public async Task ARefusedClientIsNeverAnnouncedAndGetsNoSync()
+        {
+            using var watcher = await Connect(WatcherGuid, "Watcher", 1);
+
+            using var refused = await Open();
+            await refused.Send(Sync(PilotGuid, "REFUSE me", 1));
+
+            Assert.True(await refused.IsClosed());
+            Assert.DoesNotContain(await refused.ReadAvailable(), m => m.GetProperty("MsgType").GetInt32() == 2);
+            Assert.DoesNotContain(await watcher.ReadAvailable(), m => Mentions(m, PilotGuid));
+            Assert.DoesNotContain(State.GetClients(), c => c.ClientGuid == PilotGuid);
+            var refusal = Assert.Single(_events, e => e.Type == "client.refused");
+            Assert.Equal("names", refusal.Payload.GetProperty("rule").GetString());
+            Assert.Equal("refused name", refusal.Payload.GetProperty("reason").GetString());
+            Assert.Equal("connect", refusal.Payload.GetProperty("trigger").GetString());
+            Assert.DoesNotContain(_events, e => e.Type == "client.connected" && e.ClientGuid == PilotGuid);
+        }
+
+        [Fact]
+        public async Task ARefusedRenameDisconnectsWithoutBeingSent()
+        {
+            using var watcher = await Connect(WatcherGuid, "Watcher", 1);
+            using var pilot = await Connect(PilotGuid, "Pilot", 1);
+            await watcher.ReadAvailable();
+
+            await pilot.Send(Update(0, PilotGuid, "REFUSE renamed", 1));
+
+            Assert.True(await pilot.IsClosed());
+            var seen = await watcher.ReadAvailable();
+            Assert.DoesNotContain(seen, m => m.ToString().Contains("REFUSE renamed", StringComparison.Ordinal));
+            Assert.DoesNotContain(State.GetClients(), c => c.ClientGuid == PilotGuid);
+            var refusal = Assert.Single(_events, e => e.Type == "client.refused");
+            Assert.Equal("name_changed", refusal.Payload.GetProperty("trigger").GetString());
+            Assert.Equal("REFUSE renamed", refusal.Payload.GetProperty("requestedName").GetString());
+            Assert.Equal("Pilot", refusal.Payload.GetProperty("client").GetProperty("name").GetString());
+            Assert.DoesNotContain(_events, e => e.Type == "client.name_changed");
+        }
+
+        [Fact]
+        public async Task AFlagIsReportedOnceWhileItApplies()
+        {
+            using var pilot = await Connect(PilotGuid, "FLAG pilot", 1);
+            await pilot.Send(Update(0, PilotGuid, "FLAG pilot", 2));
+            await pilot.Send(Update(3, PilotGuid, "FLAG pilot", 1));
+            await pilot.Send(Update(0, PilotGuid, "FLAG pilot again", 1));
+            await WaitFor(() => Client(PilotGuid)?.Name == "FLAG pilot again");
+
+            var flag = Assert.Single(_events, e => e.Type == "client.flagged");
+            Assert.Equal("flagged name", flag.Payload.GetProperty("reason").GetString());
+            Assert.Equal("connect", flag.Payload.GetProperty("trigger").GetString());
+
+            // Once the flag is gone, it is new again when it comes back.
+            await pilot.Send(Update(0, PilotGuid, "Pilot", 1));
+            await pilot.Send(Update(0, PilotGuid, "FLAG pilot", 1));
+            await WaitFor(() => Client(PilotGuid)?.Name == "FLAG pilot");
+            Assert.Equal(2, _events.Count(e => e.Type == "client.flagged"));
+        }
+
+        [Fact]
+        public async Task ARuleThatThrowsAllows()
+        {
+            using var pilot = await Connect(PilotGuid, "THROW pilot", 1);
+            Assert.NotNull(Client(PilotGuid));
+        }
+
+        [Fact]
+        public async Task RevokingDisconnectsTheClient()
+        {
+            var token = Issue("Kenway", TestRoles.InstructorRole());
+            var id = Access.List().Single().Id;
+            using var pilot = await Connect(PilotGuid, "Kenway", 1, token);
+
+            using (var request = ServerEndToEndTests.Authorized(HttpMethod.Delete, $"/api/v1/client-credentials/{id}", _writeKey))
+            using (var response = await _http.SendAsync(request, TestContext.Current.CancellationToken))
+            {
+                Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+            }
+
+            Assert.True(await pilot.IsClosed());
+            await WaitFor(() => Client(PilotGuid) == null);
+            Assert.Contains(_roleChanges, c => c.Reason == ClientRolesChangeReason.Revoked && c.ClientGuid == PilotGuid);
+            Assert.DoesNotContain(_roleChanges, c => c.Reason == ClientRolesChangeReason.Disconnected);
+            var revoked = Assert.Single(_events, e => e.Type == "admin.client_credential_revoked");
+            Assert.Equal("api:writer", revoked.Actor);
+            Assert.Equal(PilotGuid, revoked.Payload.GetProperty("disconnectedClient").GetString());
+
+            using (var again = ServerEndToEndTests.Authorized(HttpMethod.Delete, $"/api/v1/client-credentials/{id}", _writeKey))
+            using (var response = await _http.SendAsync(again, TestContext.Current.CancellationToken))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+            }
+
+            using (var missing = ServerEndToEndTests.Authorized(HttpMethod.Delete, "/api/v1/client-credentials/999", _writeKey))
+            using (var response = await _http.SendAsync(missing, TestContext.Current.CancellationToken))
+            {
+                Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+            }
+
+            // The revoked token no longer gets in.
+            using var retry = await Open();
+            await retry.Send(Sync(PilotGuid, "Kenway", 1, token));
+            Assert.True(await retry.IsClosed());
+        }
+
+        [Fact]
+        public async Task EditingRolesRunsTheRulesAgainAndRefusesWhatTheyNowRefuse()
+        {
+            var token = Issue("Kenway", TestRoles.InstructorRole());
+            var id = Access.List().Single().Id;
+            using var watcher = await Connect(WatcherGuid, "Watcher", 1);
+            using var pilot = await Connect(PilotGuid, "INST Kenway", 1, token);
+            Assert.DoesNotContain(_events, e => e.Type == "client.refused");
+
+            // Keeping the role changes nothing.
+            Assert.Equal(ClientCredentialOutcome.Done,
+                Access.SetRoles(id, new[] { TestRoles.InstructorRole(), TestRoles.ObserverRole() }, "admin").Outcome);
+            Assert.False(await pilot.IsClosed(TimeSpan.FromMilliseconds(300)));
+            var recheck = InstructorRule.Seen.Last();
+            Assert.Equal(ClientAdmissionTrigger.Recheck, recheck.Trigger);
+            Assert.Equal("INST Kenway", recheck.Name);
+            Assert.Equal("INST Kenway", recheck.PreviousName);
+            Assert.Equal(1, recheck.PreviousCoalition);
+            Assert.Equal(new[] { "instructor", "observer" }, recheck.Roles.Select(r => r.Id));
+
+            // Losing the role the rule needs disconnects the client.
+            using (var request = ServerEndToEndTests.Authorized(HttpMethod.Put, $"/api/v1/client-credentials/{id}/roles", _writeKey))
+            {
+                request.Content = JsonContent.Create(new { roles = new object[] { new { id = "observer" } } });
+                using var response = await _http.SendAsync(request, TestContext.Current.CancellationToken);
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            }
+
+            Assert.True(await pilot.IsClosed());
+            await WaitFor(() => Client(PilotGuid) == null);
+            Assert.NotNull(Client(WatcherGuid));
+            var refusal = Assert.Single(_events, e => e.Type == "client.refused");
+            Assert.Equal("instructor names", refusal.Payload.GetProperty("rule").GetString());
+            Assert.Equal("recheck", refusal.Payload.GetProperty("trigger").GetString());
+            Assert.Equal(ClientAccess.RolesEditedRecheck, refusal.Payload.GetProperty("recheck").GetString());
+            Assert.Equal(id, refusal.Payload.GetProperty("credential").GetProperty("id").GetInt64());
+        }
+
+        [Fact]
+        public async Task EditingRolesFlagsOnceAndClearsTheFlag()
+        {
+            InstructorRule.Without = ClientAdmissionOutcome.Flag;
+            var token = Issue("Kenway", TestRoles.InstructorRole());
+            var id = Access.List().Single().Id;
+            using var pilot = await Connect(PilotGuid, "INST Kenway", 1, token);
+
+            Access.SetRoles(id, new[] { TestRoles.ObserverRole() }, "admin");
+            var flag = Assert.Single(_events, e => e.Type == "client.flagged");
+            Assert.Equal("recheck", flag.Payload.GetProperty("trigger").GetString());
+            Assert.Equal("instructor name without the role", flag.Payload.GetProperty("reason").GetString());
+
+            // Still flagged: not reported again.
+            Access.SetRoles(id, new[] { TestRoles.ObserverRole() }, "admin");
+            Assert.Single(_events, e => e.Type == "client.flagged");
+
+            // Allowed clears the flag, so it is new again when it comes back.
+            Access.SetRoles(id, new[] { TestRoles.InstructorRole() }, "admin");
+            Access.SetRoles(id, new[] { TestRoles.ObserverRole() }, "admin");
+            Assert.Equal(2, _events.Count(e => e.Type == "client.flagged"));
+            Assert.False(await pilot.IsClosed(TimeSpan.FromMilliseconds(300)));
+        }
+
+        [Fact]
+        public async Task RecheckAllAppliesARuleThatChanged()
+        {
+            InstructorRule.Without = ClientAdmissionOutcome.Flag;
+            using var honest = await Connect(OtherGuid, "Pilot", 1);
+            using var pilot = await Connect(PilotGuid, "INST Bob", 2);
+            var flag = Assert.Single(_events, e => e.Type == "client.flagged");
+            Assert.Equal("connect", flag.Payload.GetProperty("trigger").GetString());
+
+            var roles = _app.Services.GetRequiredService<IClientRoles>();
+            roles.RecheckAll("test setting changed");
+            Assert.Single(_events, e => e.Type == "client.flagged");
+            Assert.Contains(InstructorRule.Seen, c => c.Trigger == ClientAdmissionTrigger.Recheck &&
+                                                      c.ClientGuid == OtherGuid && c.PreviousName == "Pilot");
+
+            InstructorRule.Without = ClientAdmissionOutcome.Refuse;
+            roles.RecheckAll("test setting changed");
+
+            Assert.True(await pilot.IsClosed());
+            await WaitFor(() => Client(PilotGuid) == null);
+            Assert.NotNull(Client(OtherGuid));
+            Assert.False(await honest.IsClosed(TimeSpan.FromMilliseconds(300)));
+            var refusal = Assert.Single(_events, e => e.Type == "client.refused");
+            Assert.Equal("recheck", refusal.Payload.GetProperty("trigger").GetString());
+            Assert.Equal("test setting changed", refusal.Payload.GetProperty("recheck").GetString());
+            Assert.Equal("INST Bob", refusal.Payload.GetProperty("client").GetProperty("name").GetString());
+        }
+
+        [Fact]
+        public async Task CredentialsCanBeListedByRole()
+        {
+            Issue("Kenway", TestRoles.InstructorRole());
+            Issue("Hartmann", TestRoles.ObserverRole());
+            Issue("Both", TestRoles.InstructorRole(), TestRoles.ObserverRole());
+
+            var all = await Get("/api/v1/client-credentials");
+            Assert.Equal(3, all.GetArrayLength());
+            var instructors = await Get("/api/v1/client-credentials?role=instructor");
+            Assert.Equal(new[] { "Both", "Kenway" },
+                instructors.EnumerateArray().Select(c => c.GetProperty("owner").GetString()).OrderBy(o => o));
+            Assert.Equal(0, (await Get("/api/v1/client-credentials?role=nobody")).GetArrayLength());
+        }
+
+        [Fact]
+        public async Task OneClientAtATimePerCredential()
+        {
+            var token = Issue("Kenway", TestRoles.InstructorRole());
+            using var first = await Connect(PilotGuid, "Kenway", 1, token);
+
+            using var second = await Open();
+            await second.Send(Sync(OtherGuid, "Kenway too", 1, token));
+            Assert.True(await second.IsClosed());
+            Assert.Null(Client(OtherGuid));
+            var refusal = Assert.Single(_events, e => e.Type == "client.refused");
+            Assert.Equal("credential", refusal.Payload.GetProperty("rule").GetString());
+            Assert.Equal("credential already in use by another client",
+                refusal.Payload.GetProperty("reason").GetString());
+
+            // The same client reconnecting from the same address takes its guid and credential over.
+            using var again = await Connect(PilotGuid, "Kenway", 1, token);
+            Assert.True(await first.IsClosed());
+            await Task.Delay(300, TestContext.Current.CancellationToken);
+            Assert.Equal("instructor", Assert.Single(Access.GetRoles(PilotGuid)).Id);
+            Assert.NotNull(Access.GetConnectedClient(Access.List().Single().Id));
+
+            // Once it leaves, the credential is free.
+            again.Dispose();
+            await WaitFor(() => Client(PilotGuid) == null);
+            await WaitFor(() => _roleChanges.Any(c => c.Reason == ClientRolesChangeReason.Disconnected));
+            using var other = await Connect(OtherGuid, "Kenway", 1, token);
+            Assert.Equal("Kenway", Access.GetCredential(OtherGuid).Owner);
+        }
+
+        [Fact]
+        public async Task AnExpiredCredentialIsDisconnectedAndRefused()
+        {
+            var token = Issue("Kenway", TestRoles.ObserverRole());
+            using var pilot = await Connect(PilotGuid, "Kenway", 1, token);
+
+            Access.CheckExpiry(DateTime.UtcNow.AddDays(31));
+
+            Assert.True(await pilot.IsClosed());
+            var refusal = Assert.Single(_events, e => e.Type == "client.refused");
+            Assert.Equal("credential expired", refusal.Payload.GetProperty("reason").GetString());
+            Assert.Contains(_roleChanges, c => c.Reason == ClientRolesChangeReason.Expired);
+
+            using (var connection = _app.Services.GetRequiredService<SrsDatabase>().Open())
+            using (var command = connection.CreateCommand())
+            {
+                command.CommandText = "UPDATE client_credentials SET expires_at = '2020-01-01T00:00:00.0000000Z';";
+                command.ExecuteNonQuery();
+            }
+
+            Access.Reload();
+            using var retry = await Open();
+            await retry.Send(Sync(PilotGuid, "Kenway", 1, token));
+            Assert.True(await retry.IsClosed());
+            Assert.Equal("credential expired",
+                _events.Last(e => e.Type == "auth.client_credential_failed").Payload.GetProperty("reason").GetString());
+        }
+
+        [Fact]
+        public async Task TheApiIssuesOnceAndNeverShowsTheTokenAgain()
+        {
+            var token = TestContext.Current.CancellationToken;
+            // Everything the server logs while this runs (tests don't log to files).
+            var logged = new NLog.Targets.MemoryTarget("credential-test")
+            {
+                Layout = "${message} ${exception:format=tostring}"
+            };
+            var previousLogging = NLog.LogManager.Configuration;
+            var logging = new NLog.Config.LoggingConfiguration();
+            logging.AddRule(NLog.LogLevel.Trace, NLog.LogLevel.Fatal, logged);
+            NLog.LogManager.Configuration = logging;
+            try
+            {
+                await IssueThroughTheApi(logged, token);
+            }
+            finally
+            {
+                NLog.LogManager.Configuration = previousLogging;
+            }
+        }
+
+        private async Task IssueThroughTheApi(NLog.Targets.MemoryTarget logged, System.Threading.CancellationToken token)
+        {
+            var roles = await Get("/api/v1/client-roles");
+            Assert.Equal(new[] { "instructor", "observer" }, roles.EnumerateArray().Select(r => r.GetProperty("id").GetString()));
+            Assert.Equal("Coalition", roles[0].GetProperty("fields")[1].GetProperty("kind").GetString());
+
+            using var invalid = ServerEndToEndTests.Authorized(HttpMethod.Post, "/api/v1/client-credentials", _writeKey);
+            invalid.Content = JsonContent.Create(new
+            {
+                owner = "",
+                roles = new object[] { new { id = "instructor", fields = new { squadron = "Kenway", coalition = "5" } } }
+            });
+            using (var response = await _http.SendAsync(invalid, token))
+            {
+                Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+                var body = await response.Content.ReadFromJsonAsync<JsonElement>(token);
+                Assert.Equal("Enter who the credential is for.", body.GetProperty("errors").GetProperty("owner").GetString());
+                Assert.Equal("Coalition must be Allies or Axis.",
+                    body.GetProperty("errors").GetProperty("roles.instructor.coalition").GetString());
+            }
+
+            using var issue = ServerEndToEndTests.Authorized(HttpMethod.Post, "/api/v1/client-credentials", _writeKey);
+            issue.Content = JsonContent.Create(new
+            {
+                owner = "Kenway",
+                durationMinutes = 120,
+                roles = new object[] { new { id = "instructor", fields = new { squadron = "Kenway", coalition = "allies" } } }
+            });
+            string issued;
+            long id;
+            using (var response = await _http.SendAsync(issue, token))
+            {
+                Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+                var body = await response.Content.ReadFromJsonAsync<JsonElement>(token);
+                issued = body.GetProperty("token").GetString();
+                id = body.GetProperty("credential").GetProperty("id").GetInt64();
+                Assert.Equal($"/api/v1/client-credentials/{id}", response.Headers.Location?.OriginalString);
+                Assert.Equal("1", body.GetProperty("credential").GetProperty("roles")[0].GetProperty("fields")
+                    .GetProperty("coalition").GetString());
+            }
+
+            Assert.StartsWith("srsc_", issued);
+            var secret = issued.Substring(issued.LastIndexOf('_') + 1);
+
+            using var setRoles = ServerEndToEndTests.Authorized(HttpMethod.Put, $"/api/v1/client-credentials/{id}/roles", _writeKey);
+            setRoles.Content = JsonContent.Create(new { roles = new object[] { new { id = "observer" } } });
+            using (var response = await _http.SendAsync(setRoles, token))
+            {
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            }
+
+            using var pilot = await Connect(PilotGuid, "Kenway", 1, issued);
+            using var garbled = await Open();
+            await garbled.Send("{\"Auth\":\"" + issued + "\",\"MsgType\":2,\"Client\":{\"ClientGuid\":5,");
+            await garbled.Send("{\"Auth\":\"" + issued + "\",\"Version\":\"1.0.5.1\",\"MsgType\":\"nope\"}");
+
+            foreach (var path in new[] { "/api/v1/client-credentials", $"/api/v1/client-credentials/{id}", "/api/v1/clients" })
+            {
+                var body = (await Get(path)).GetRawText();
+                Assert.DoesNotContain(secret, body);
+                Assert.Contains("Kenway", body);
+            }
+
+            // Every event, published and stored.
+            Assert.All(_events, e => Assert.DoesNotContain(secret, e.Message + e.Payload.GetRawText()));
+            var audit = _app.Services.GetRequiredService<AuditLog>();
+            await WaitFor(() => audit.Query(type: "client.authenticated").Count == 1);
+            using (var connection = _app.Services.GetRequiredService<SrsDatabase>().Open())
+            using (var command = connection.CreateCommand())
+            {
+                command.CommandText =
+                    "SELECT COUNT(*) FROM events WHERE instr(message, $secret) > 0 OR instr(payload, $secret) > 0;";
+                command.Parameters.AddWithValue("$secret", secret);
+                Assert.Equal(0L, (long)command.ExecuteScalar());
+            }
+
+            Assert.Contains(audit.Query(), e => e.Type == "admin.client_credential_roles_changed");
+
+            // Nor in the log, though the garbled lines were logged.
+            await WaitFor(() => logged.Logs.Count(l => l.Contains("Unable to process JSON", StringComparison.Ordinal)) == 2);
+            Assert.All(logged.Logs.ToList(), line => Assert.DoesNotContain(secret, line));
+        }
+
+        [Fact]
+        public async Task TheAdminPagesShowCredentialsAndRoles()
+        {
+            var token = TestContext.Current.CancellationToken;
+            var issued = Issue("Kenway", TestRoles.InstructorRole(), TestRoles.ObserverRole());
+            using (var connection = _app.Services.GetRequiredService<SrsDatabase>().Open())
+            using (var command = connection.CreateCommand())
+            {
+                // A role of a plugin that is no longer loaded.
+                command.CommandText =
+                    "INSERT INTO client_credential_roles (credential_id, role_id, fields) SELECT id, 'gone', '{}' FROM client_credentials;";
+                command.ExecuteNonQuery();
+            }
+
+            Access.Reload();
+            Assert.Empty(Access.GetRoles(PilotGuid));
+            using var pilot = await Connect(PilotGuid, "Kenway", 1, issued);
+            Assert.Equal(new[] { "instructor", "observer" }, Access.GetRoles(PilotGuid).Select(r => r.Id));
+
+            var cookies = new CookieContainer();
+            using var browser = new HttpClient(new HttpClientHandler { CookieContainer = cookies }) { BaseAddress = _http.BaseAddress };
+            var login = await browser.GetStringAsync("/login", token);
+            var antiforgery = System.Text.RegularExpressions.Regex
+                .Match(login, "name=\"__RequestVerificationToken\" value=\"([^\"]+)\"").Groups[1].Value;
+            using (var form = new FormUrlEncodedContent(new[]
+                   {
+                       new KeyValuePair<string, string>("__RequestVerificationToken", antiforgery),
+                       new KeyValuePair<string, string>("returnUrl", "/client-access"),
+                       new KeyValuePair<string, string>("password", "correct-horse")
+                   }))
+            using (var response = await browser.PostAsync("/account/login", form, token))
+            {
+                Assert.Equal("/client-access", response.RequestMessage!.RequestUri!.AbsolutePath);
+                var page = await response.Content.ReadAsStringAsync(token);
+                Assert.Contains("Issue a credential", page);
+                Assert.Contains("Instructor", page);
+                Assert.Contains("Squadron: Kenway, Coalition: Allies (Red)", page);
+                Assert.Contains("plugin not loaded", page);
+                Assert.Contains("CONNECTED", page);
+                Assert.Contains("Client Access", page);
+                Assert.DoesNotContain("id=\"issue-instructor-squadron\"", page);
+                Assert.DoesNotContain(issued.Substring(issued.LastIndexOf('_') + 1), page);
+            }
+
+            // ?role= ticks that role in the issue form, so its fields show.
+            var preselected = await browser.GetStringAsync("/client-access?role=instructor", token);
+            Assert.Contains("id=\"issue-instructor-squadron\"", preselected);
+            Assert.DoesNotContain("id=\"issue-instructor-squadron\"",
+                await browser.GetStringAsync("/client-access?role=nobody", token));
+
+            var clients = await browser.GetStringAsync("/clients", token);
+            Assert.Contains("Kenway", clients);
+            Assert.Contains(">instructor<", clients);
+        }
+
+        private string Issue(string owner, params ClientRole[] roles)
+        {
+            var result = Access.Issue(owner, TimeSpan.FromDays(30), null, roles, "admin");
+            Assert.Equal(ClientCredentialOutcome.Done, result.Outcome);
+            return result.Token;
+        }
+
+        private async Task<JsonElement> Get(string path)
+        {
+            using var request = ServerEndToEndTests.Authorized(HttpMethod.Get, path, _writeKey);
+            using var response = await _http.SendAsync(request, TestContext.Current.CancellationToken);
+            response.EnsureSuccessStatusCode();
+            return await response.Content.ReadFromJsonAsync<JsonElement>(TestContext.Current.CancellationToken);
+        }
+
+        private SRClient Client(string guid) => State.GetClients().SingleOrDefault(c => c.ClientGuid == guid);
+
+        private static bool Mentions(JsonElement message, string guid) =>
+            message.ToString().Contains(guid, StringComparison.Ordinal);
+
+        private static string Sync(string guid, string name, int coalition, string auth = null) =>
+            "{" + (auth == null ? "" : "\"Auth\":" + JsonSerializer.Serialize(auth) + ",") +
+            "\"ServerType\":\"IL2-SRS\",\"Version\":\"1.0.5.1\",\"MsgType\":2,\"Client\":{\"ClientGuid\":\"" + guid +
+            "\",\"Name\":\"" + name + "\",\"Coalition\":" + coalition + "}}";
+
+        /// <summary>An UPDATE (0) or RADIO_UPDATE (3) about <paramref name="guid"/>.</summary>
+        private static string Update(int type, string guid, string name, int coalition) =>
+            "{\"ServerType\":\"IL2-SRS\",\"Version\":\"1.0.5.1\",\"MsgType\":" + type + ",\"Client\":{\"ClientGuid\":\"" +
+            guid + "\",\"Name\":\"" + name + "\",\"Coalition\":" + coalition + "}}";
+
+        private static async Task WaitFor(Func<bool> condition)
+        {
+            for (var i = 0; i < 100 && !condition(); i++)
+            {
+                await Task.Delay(50, TestContext.Current.CancellationToken);
+            }
+
+            Assert.True(condition());
+        }
+
+        private async Task<SrsConnection> Open()
+        {
+            var tcp = new TcpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            await tcp.ConnectAsync(IPAddress.Loopback, _srsPort, TestContext.Current.CancellationToken);
+            return new SrsConnection(tcp);
+        }
+
+        /// <summary>Connects and waits for the server's SYNC reply.</summary>
+        private async Task<SrsConnection> Connect(string guid, string name, int coalition, string auth = null)
+        {
+            var connection = await Open();
+            await connection.Send(Sync(guid, name, coalition, auth));
+            JsonElement message;
+            do
+            {
+                message = await connection.Read(TimeSpan.FromSeconds(5));
+            } while (message.GetProperty("MsgType").GetInt32() != 2);
+
+            await WaitFor(() => State.GetClients().Any(c => c.ClientGuid == guid));
+            return connection;
+        }
+
+        private sealed class SrsConnection : IDisposable
+        {
+            private readonly TcpClient _tcp;
+            private readonly StreamReader _reader;
+            private Task<string> _pending;
+
+            public SrsConnection(TcpClient tcp)
+            {
+                _tcp = tcp;
+                _reader = new StreamReader(tcp.GetStream(), Encoding.UTF8);
+            }
+
+            public async Task Send(string json)
+            {
+                var bytes = Encoding.UTF8.GetBytes(json + "\n");
+                try
+                {
+                    await _tcp.GetStream().WriteAsync(bytes, TestContext.Current.CancellationToken);
+                }
+                catch (IOException)
+                {
+                    // Already closed by the server.
+                }
+            }
+
+            private async Task<(bool Done, string Line)> ReadLine(TimeSpan wait)
+            {
+                _pending ??= _reader.ReadLineAsync();
+                var finished = await Task.WhenAny(_pending, Task.Delay(wait, TestContext.Current.CancellationToken));
+                if (finished != _pending)
+                {
+                    return (false, null);
+                }
+
+                string line;
+                try
+                {
+                    line = await _pending;
+                }
+                catch (IOException)
+                {
+                    line = null;
+                }
+                catch (ObjectDisposedException)
+                {
+                    line = null;
+                }
+
+                _pending = null;
+                return (true, line);
+            }
+
+            public async Task<JsonElement> Read(TimeSpan wait)
+            {
+                var (done, line) = await ReadLine(wait);
+                Assert.True(done, "No message arrived.");
+                Assert.NotNull(line);
+                return JsonDocument.Parse(line).RootElement.Clone();
+            }
+
+            /// <summary>The messages that arrive within a short time, or were read while waiting for the close.</summary>
+            public async Task<JsonElement[]> ReadAvailable()
+            {
+                var messages = new List<JsonElement>(Seen);
+                Seen.Clear();
+                while (true)
+                {
+                    var (done, line) = await ReadLine(TimeSpan.FromMilliseconds(300));
+                    if (!done || line == null)
+                    {
+                        return messages.ToArray();
+                    }
+
+                    messages.Add(JsonDocument.Parse(line).RootElement.Clone());
+                }
+            }
+
+            private List<JsonElement> Seen { get; } = new List<JsonElement>();
+
+            /// <summary>True when the server closes the connection within the wait (default 5 s).</summary>
+            public async Task<bool> IsClosed(TimeSpan? wait = null)
+            {
+                var until = DateTime.UtcNow + (wait ?? TimeSpan.FromSeconds(5));
+                while (DateTime.UtcNow < until)
+                {
+                    var (done, line) = await ReadLine(until - DateTime.UtcNow);
+                    if (done && line == null)
+                    {
+                        return true;
+                    }
+
+                    if (done)
+                    {
+                        Seen.Add(JsonDocument.Parse(line).RootElement.Clone());
+                    }
+                }
+
+                return false;
+            }
+
+            public void Dispose()
+            {
+                _tcp.Dispose();
+            }
+        }
+    }
+}

@@ -2,8 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
+using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Network;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Plugins;
 using NetCoreServer;
 using Newtonsoft.Json;
 using NLog;
@@ -13,6 +16,11 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
     public class SRSClientSession : TcpSession
     {
         private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
+
+        // An Auth value, or anything that looks like a client credential token, in text that is logged.
+        private static readonly Regex AuthValue = new(@"(""Auth""\s*:\s*)""(?:[^""\\]|\\.)*""",
+            RegexOptions.CultureInvariant);
+        private static readonly Regex Token = new(@"srsc_[A-Za-z0-9_\-]+", RegexOptions.CultureInvariant);
 
         private readonly BanStore _banList;
 
@@ -29,6 +37,27 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
 
         /// <summary>Set once a message for another client's guid has been dropped and logged, so it is logged once.</summary>
         internal bool ReportedForeignGuid { get; set; }
+
+        /// <summary>
+        /// The <c>Auth</c> of the message that is registering this connection (a client credential token), until
+        /// it has been checked. Never log it.
+        /// </summary>
+        internal string Auth { get; set; }
+
+        /// <summary>The client this connection registered, once it has.</summary>
+        internal SRClient Client { get; set; }
+
+        /// <summary>The credential the client connected with, or null; cleared when it is revoked or expires.</summary>
+        internal ClientCredentialInfo Credential { get; set; }
+
+        /// <summary>The roles the credential gives (those of loaded plugins); empty without one.</summary>
+        internal IReadOnlyList<ClientRole> Roles { get; set; } = Array.Empty<ClientRole>();
+
+        /// <summary>The admission flags last raised for the client (rule and reason), so each is reported once.</summary>
+        internal IReadOnlyCollection<string> ActiveFlags { get; set; } = Array.Empty<string>();
+
+        /// <summary>Held while the admission rules run for this client, so changes and rechecks don't interleave.</summary>
+        internal object AdmissionLock { get; } = new object();
 
         public SRSClientSession(ServerSync server, BanStore banList) : base(server)
         {
@@ -65,9 +94,9 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             ((ServerSync)Server).HandleDisconnect(this);
         }
 
-        private List<NetworkMessage> GetNetworkMessage()
+        private List<(NetworkMessage Message, string Auth)> GetNetworkMessage()
         {
-            List<NetworkMessage> messages = new List<NetworkMessage>();
+            var messages = new List<(NetworkMessage Message, string Auth)>();
             //search for a \n, extract up to that \n and then remove from buffer
             var content = _receiveBuffer.ToString();
             while (content.Length > 2 && content.Contains("\n"))
@@ -80,15 +109,18 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
 
                 try
                 {
-                    var networkMessage = JsonConvert.DeserializeObject<NetworkMessage>(message.Trim());
+                    var json = message.Trim();
+                    var networkMessage = JsonConvert.DeserializeObject<NetworkMessage>(json);
                     if (networkMessage != null)
                     {
-                        messages.Add(networkMessage);
+                        // Only a message that can still register the connection carries a credential.
+                        messages.Add((networkMessage, SRSGuid == null ? ReadAuth(json) : null));
                     }
                 }
                 catch (Exception ex)
                 {
-                    Logger.Error(ex, $"Unable to process JSON: \n {message}");
+                    // Without the exception's stack and with any credential blanked: the line may carry Auth.
+                    Logger.Error($"Unable to process JSON from {RemoteAddress}: {Redact(ex.Message)}\n {Redact(message)}");
                 }
 
                 //load in next part
@@ -102,10 +134,71 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         {
             _receiveBuffer.Append(Encoding.UTF8.GetString(buffer, (int)offset, (int)size));
 
-            foreach (var s in GetNetworkMessage())
+            foreach (var (message, auth) in GetNetworkMessage())
             {
-                ((ServerSync)Server).HandleMessage(this, s);
+                // A refused client is disconnected; the rest of what it sent is dropped.
+                if (!IsConnected)
+                {
+                    break;
+                }
+
+                if (SRSGuid == null)
+                {
+                    Auth = auth;
+                }
+
+                ((ServerSync)Server).HandleMessage(this, message);
             }
+        }
+
+        /// <summary>The top-level <c>Auth</c> string of a JSON message, or null.</summary>
+        internal static string ReadAuth(string json)
+        {
+            if (json.IndexOf("\"Auth\"", StringComparison.Ordinal) < 0)
+            {
+                return null;
+            }
+
+            try
+            {
+                using var reader = new JsonTextReader(new StringReader(json)) { DateParseHandling = DateParseHandling.None };
+                if (!reader.Read() || reader.TokenType != JsonToken.StartObject)
+                {
+                    return null;
+                }
+
+                while (reader.Read() && reader.TokenType == JsonToken.PropertyName)
+                {
+                    var name = (string)reader.Value;
+                    if (!reader.Read())
+                    {
+                        return null;
+                    }
+
+                    if (name == "Auth")
+                    {
+                        return reader.TokenType == JsonToken.String ? (string)reader.Value : null;
+                    }
+
+                    reader.Skip();
+                }
+            }
+            catch (JsonException)
+            {
+            }
+
+            return null;
+        }
+
+        /// <summary>Blanks credentials in text that is about to be logged.</summary>
+        internal static string Redact(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return text;
+            }
+
+            return Token.Replace(AuthValue.Replace(text, "$1\"(redacted)\""), "srsc_(redacted)");
         }
 
         protected override void OnTrySendException(Exception ex)

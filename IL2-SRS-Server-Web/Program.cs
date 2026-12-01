@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Runtime;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Access;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Admin;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Api;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Audit;
@@ -140,6 +141,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server
             builder.Services.AddSingleton<IEventBus>(services => services.GetRequiredService<ServerEvents>());
             builder.Services.AddSingleton<IServerStatusEvents>(services => services.GetRequiredService<ServerEvents>());
             builder.Services.AddSingleton<IEventTypeRegistry, EventTypeRegistry>();
+            builder.Services.AddSingleton<ClientAccess>();
+            builder.Services.AddSingleton<IClientRoles>(services => services.GetRequiredService<ClientAccess>());
             builder.Services.AddSingleton<ServerState>();
             builder.Services.AddSingleton<ClientEventRecorder>();
             builder.Services.AddSingleton<ServerAdminService>();
@@ -284,6 +287,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server
             services.AddSingleton(settings);
             services.AddSingleton(bans);
             services.AddSingleton(new ApiKeyStore(database));
+            services.AddSingleton(new ClientCredentialStore(database));
             services.AddSingleton(new AuditRetention
             {
                 Days = ReadPositiveInt(configuration, AuditRetention.DaysKey, 30),

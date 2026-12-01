@@ -46,6 +46,26 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Events
             new("apiKey.prefix", "string", "Key prefix shown in the admin UI", "a1b2c3d4")
         };
 
+        private static readonly SrsEventField[] CredentialFields =
+        {
+            new("credential.id", "number", "Client credential id", 3),
+            new("credential.owner", "string", "Who the credential was issued to", "Kenway"),
+            new("credential.prefix", "string", "Token prefix shown on the Client Access page", "a1b2c3d4"),
+            new("credential.expiresAt", "string", "Expiry time (UTC, ISO 8601)", "2026-12-29T18:00:00.0000000Z"),
+            new("credential.roles", "array", "Ids of the roles the credential gives", new[] { "instructor" })
+        };
+
+        private static readonly SrsEventField[] AdmissionFields =
+        {
+            new("rule", "string", "The rule that decided, or \"credential\" for credential checks", "instructor names"),
+            new("reason", "string", "Why", "instructor name without the instructor role"),
+            new("trigger", "string", "connect, name_changed, coalition_changed, recheck or expired", "connect"),
+            new("recheck", "string",
+                "On a recheck: why the rules ran again (\"roles edited\", or what a plugin gave)", "roles edited"),
+            new("requestedName", "string", "On a name or coalition change: the name asked for", "INST Kenway"),
+            new("requestedCoalition", "number", "On a name or coalition change: the coalition asked for", 1)
+        };
+
         private static readonly SrsEventField[] RemoteFields =
         {
             new("ip", "string", "Remote IP address", "203.0.113.7")
@@ -71,6 +91,34 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Events
         public static readonly SrsEventType ClientRejected = new("client.rejected", EventCategory.Client,
             "Connection refused", "A connection was refused: banned address, unsupported version or not an SRS client.",
             RemoteFields, new SrsEventField[] { new("reason", "string", "Why the connection was refused", "banned") });
+
+        public static readonly SrsEventType ClientAuthenticated = new("client.authenticated", EventCategory.Client,
+            "Client authenticated", "A client connected with a valid client credential and got its roles.",
+            ClientFields, CredentialFields);
+
+        public static readonly SrsEventType ClientFlagged = new("client.flagged", EventCategory.Client,
+            "Client flagged",
+            "An admission rule let a client connect or change name or coalition, but reported it. Reported once " +
+            "while the same flag applies to the client.", ClientFields, AdmissionFields);
+
+        public static readonly SrsEventType ClientRefused = new("client.refused", EventCategory.Client,
+            "Client refused",
+            "A client was disconnected by an admission rule or a credential check: on connect before other " +
+            "clients heard of it, on a name or coalition change without the change being applied, or when its " +
+            "credential expired.", ClientFields, AdmissionFields,
+            new SrsEventField[] { new("credential.id", "number", "Client credential id, when it had one", 3) });
+
+        public static readonly SrsEventType ClientCredentialFailed = new("auth.client_credential_failed",
+            EventCategory.Auth, "Failed client credential",
+            "A client sent an unknown, revoked or expired credential, or kept trying from an address that sent too " +
+            "many bad ones in a minute, and was disconnected. The token is never recorded.",
+            RemoteFields, ClientFields, new SrsEventField[]
+            {
+                new("reason", "string", "unknown credential, credential revoked, credential expired or too many failed attempts",
+                    "unknown credential"),
+                new("credential.id", "number", "Credential id, when the token was a revoked or expired one", 3),
+                new("credential.owner", "string", "Credential owner, when the token was a revoked or expired one", "Kenway")
+            });
 
         public static readonly SrsEventType ClientNameChanged = new("client.name_changed", EventCategory.Client,
             "Client renamed", "A connected client changed player name.",
@@ -148,6 +196,25 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Events
         public static readonly SrsEventType ApiKeyRevoked = new("admin.api_key_revoked", EventCategory.Admin,
             "API key revoked", "An admin revoked an API key.", ApiKeyFields);
 
+        public static readonly SrsEventType ClientCredentialIssued = new("admin.client_credential_issued",
+            EventCategory.Admin, "Client credential issued", "An admin issued a client credential.", CredentialFields);
+
+        public static readonly SrsEventType ClientCredentialRolesChanged = new("admin.client_credential_roles_changed",
+            EventCategory.Admin, "Client credential roles changed", "An admin changed the roles of a client credential.",
+            CredentialFields, new SrsEventField[]
+            {
+                new("previousRoles", "array", "Role ids before the change", new[] { "instructor" })
+            });
+
+        public static readonly SrsEventType ClientCredentialRevoked = new("admin.client_credential_revoked",
+            EventCategory.Admin, "Client credential revoked",
+            "An admin revoked a client credential; its connected client was disconnected.", CredentialFields,
+            new SrsEventField[]
+            {
+                new("disconnectedClient", "string", "Guid of the client that was disconnected, if one was connected",
+                    "kq2DJtj3T0aD4l9oU1Vx3w")
+            });
+
         public static readonly SrsEventType EventLogCleared = new("admin.event_log_cleared", EventCategory.Admin,
             "Event log cleared", "An admin deleted all stored events.",
             new SrsEventField[] { new("deleted", "number", "Events deleted", 1520) });
@@ -165,10 +232,12 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Events
         {
             ServerStarted, ServerStopped, ServerStartFailed,
             ClientConnected, ClientDisconnected, ClientRejected, ClientNameChanged, ClientCoalitionChanged,
+            ClientAuthenticated, ClientFlagged, ClientRefused,
             RadioFrequencyChanged,
             ClientKicked, ClientBanned, AddressBanned, BanRemoved, ClientMuted, ClientUnmuted, SettingChanged,
-            ChannelNamesChanged, ApiKeyCreated, ApiKeyRevoked, EventLogCleared,
-            AdminLogin, AdminLoginFailed, AdminLogout
+            ChannelNamesChanged, ApiKeyCreated, ApiKeyRevoked, ClientCredentialIssued, ClientCredentialRolesChanged,
+            ClientCredentialRevoked, EventLogCleared,
+            AdminLogin, AdminLoginFailed, AdminLogout, ClientCredentialFailed
         };
 
         private static readonly Dictionary<string, SrsEventType> ByType =

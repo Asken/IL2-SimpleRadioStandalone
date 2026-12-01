@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Helpers;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Network;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Setting;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Access;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Hosting;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Settings;
 using Newtonsoft.Json;
@@ -31,15 +32,18 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         private readonly object _lifecycleLock = new object();
         private readonly ServerEvents _events;
         private readonly BanStore _banStore;
+        private readonly ClientAccess _access;
 
         private volatile UDPVoiceRouter _voiceRouter;
         private volatile ServerSync _serverSync;
         private CancellationTokenSource _exportCancellation;
 
-        public ServerState(ServerEvents events, BanStore banStore)
+        public ServerState(ServerEvents events, BanStore banStore, ClientAccess access)
         {
             _events = events;
             _banStore = banStore;
+            _access = access;
+            _access.UseConnectedClients(() => _connectedClients.Values);
         }
 
         public bool IsRunning { get; private set; }
@@ -67,7 +71,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 var port = ServerSettingsStore.Instance.GetServerPort();
 
                 var voiceRouter = new UDPVoiceRouter(_connectedClients, _events, port);
-                var serverSync = new ServerSync(_connectedClients, _banStore, _events, port);
+                var serverSync = new ServerSync(_connectedClients, _banStore, _events, _access, port);
                 try
                 {
                     voiceRouter.Start();

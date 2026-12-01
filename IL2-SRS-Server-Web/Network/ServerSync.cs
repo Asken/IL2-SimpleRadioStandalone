@@ -8,6 +8,7 @@ using System.Threading;
 using Ciribob.IL2.SimpleRadio.Standalone.Common;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Network;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Setting;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Access;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Settings;
 using NetCoreServer;
 using NLog;
@@ -22,6 +23,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
 
         private readonly ConcurrentDictionary<string, SRClient> _clients;
         private readonly ServerEvents _events;
+        private readonly ClientAccess _access;
 
         internal ServerEvents Events => _events;
 
@@ -35,11 +37,12 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
 
 
         public ServerSync(ConcurrentDictionary<string, SRClient> connectedClients, BanStore banList,
-            ServerEvents events, int port) : base(IPAddress.Any, port)
+            ServerEvents events, ClientAccess access, int port) : base(IPAddress.Any, port)
         {
             _clients = connectedClients;
             _banList = banList;
             _events = events;
+            _access = access;
             _serverSettings = ServerSettingsStore.Instance;
             _callsignProvider = new CombatBoxCallsignProvider(_serverSettings);
 
@@ -96,6 +99,9 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                     client = registered;
                 }
 
+                // Its credential is free again; its roles are gone only if the client left.
+                _access.Release(state, state.SRSGuid, client != null);
+
                 if (client != null)
                 {
                     Logger.Info("Removed Disconnected Client: {0}", state.SRSGuid);
@@ -110,6 +116,11 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             }
             else
             {
+                if (state != null)
+                {
+                    _access.Release(state, null, false);
+                }
+
                 Logger.Info("Removed Disconnected Unknown Client");
             }
 
@@ -145,6 +156,12 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 if (!HandleConnectedClient(state, message))
                 {
                     Logger.Info($"Invalid Client - disconnecting {state.SRSGuid}");
+                    return;
+                }
+
+                if ((message.MsgType == NetworkMessage.MessageType.UPDATE ||
+                     message.MsgType == NetworkMessage.MessageType.RADIO_UPDATE) && !AdmitChange(state, message))
+                {
                     return;
                 }
 
@@ -195,7 +212,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         /// <summary>
         /// Registers the guid of a connection's first message to that connection. A guid already connected is
         /// taken over from a connection at the same address (the client reconnected before the server noticed the
-        /// old connection had gone) and refused from any other address.
+        /// old connection had gone) and refused from any other address. The client's credential and the admission
+        /// rules are checked before anyone hears of it.
         /// </summary>
         private bool RegisterClient(SRSClientSession state, NetworkMessage message)
         {
@@ -203,6 +221,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             if (string.IsNullOrEmpty(srClient.ClientGuid))
             {
                 Logger.Warn($"Ignoring {message.MsgType} message without a client guid from {state.RemoteAddress}");
+                state.Auth = null;
                 return false;
             }
 
@@ -215,6 +234,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                     Logger.Warn($"Disconnecting {state.RemoteAddress}: client {srClient.ClientGuid} is already connected from another address");
                     _events.PublishConnectionRejected(state.RemoteAddress?.ToString(),
                         "client id already connected from another address");
+                    state.Auth = null;
                     state.Disconnect();
                     return false;
                 }
@@ -262,6 +282,15 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                     return false;
                 }
 
+                // Credential and admission rules: a refused client is disconnected before the SYNC reply and
+                // before other clients are told about it.
+                var admission = _access.Admit(state, srClient, takeover);
+                if (!admission.Allowed)
+                {
+                    state.Disconnect();
+                    return false;
+                }
+
                 if (takeover != null)
                 {
                     // The old connection is dropped without announcing a disconnect, since the client stays
@@ -280,13 +309,36 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 _clients[srClient.ClientGuid] = srClient;
 
                 state.SRSGuid = srClient.ClientGuid;
+                state.Client = srClient;
                 Logger.Debug($"Client connected: {state.SRSGuid} ({srClient.Name}) from {clientIp}");
 
                 _events.PublishClientConnected(srClient, clientIp.Address.ToString());
+                _access.PublishAdmitted(srClient, state.RemoteAddress?.ToString(), admission);
                 _events.PublishClientsChanged();
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// Runs the admission rules on an UPDATE or RADIO_UPDATE that changes the client's name or coalition,
+        /// before it is applied. A refused change disconnects the client without being applied or sent to others.
+        /// </summary>
+        private bool AdmitChange(SRSClientSession state, NetworkMessage message)
+        {
+            if (!_clients.TryGetValue(message.Client.ClientGuid, out var client) || client == null ||
+                ReferenceEquals(client, message.Client))
+            {
+                return true;
+            }
+
+            if (_access.AdmitChange(state, client, message.Client.Name, message.Client.Coalition))
+            {
+                return true;
+            }
+
+            state.Disconnect();
+            return false;
         }
 
         private void HandleServerSettingsMessage()
@@ -645,6 +697,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 DisconnectAll();
                 Stop();
                 _clients.Clear();
+                _access.ReleaseAll();
             }
             catch (Exception ex)
             {
