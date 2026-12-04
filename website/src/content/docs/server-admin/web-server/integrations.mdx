@@ -70,9 +70,9 @@ Every event has `server.name`, `server.version`, `server.adminUrl`, `event.type`
 
 ## Retries and runs
 
-**Retry mode** decides what happens when Discord or the web address can't be reached: no retries, every 30 seconds, or backing off from 10 seconds up to 10 minutes, up to **Max retries** times. Runs are kept across restarts.
+**Retry mode** decides what happens when Discord or the web address can't be reached: no retries, every 30 seconds, or backing off from 10 seconds up to 10 minutes, up to **Max retries** times. Runs are kept across restarts: a run a restart interrupts runs again, and if a second restart interrupts it, it fails instead, so a run that stops the server can't run on every start.
 
-**Runs** on the Integrations page lists every run with its result. **Run again** sends a finished run once more.
+**Runs** on the Integrations page lists every run with its result. **Run again** sends a finished run once more, including one that failed this way.
 
 :::caution[Back up the keys folder]
 Webhook addresses and headers are stored encrypted with the keys in the `keys` folder and are never shown again. Back up `keys` together with `srs.db`; without it, they have to be entered again.
