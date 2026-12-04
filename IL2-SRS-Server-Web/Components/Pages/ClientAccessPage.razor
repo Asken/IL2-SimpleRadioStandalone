@@ -1,0 +1,495 @@
+@page "/client-access"
+@attribute [Authorize]
+@inherits LiveComponent
+@inject ClientAccess Access
+@inject ToastService Toast
+
+<PageTitle>Client Access · IL2-SRS Server</PageTitle>
+
+<div class="page-head">
+    <h1>Client Access</h1>
+    <span class="muted">@_credentials.Count(c => c.IsActive(DateTime.UtcNow)) active</span>
+</div>
+
+<p class="muted">
+    A client credential gives an SRS client roles that plugins use. The client sends the token as
+    <code>Auth</code> in its first message. Clients without one connect as before.
+    One client at a time can use a credential; revoking it disconnects that client.
+    The token is sent unencrypted on the SRS connection, so keep expiries short.
+</p>
+
+<section class="panel">
+    <h2>Issue a credential</h2>
+    @if (Access.Definitions.Count == 0)
+    {
+        <p class="muted">No roles are defined. Roles come from plugins: load one that defines a role to issue credentials.</p>
+    }
+    else
+    {
+        <form novalidate @onsubmit="Issue">
+            <div class="inline-form">
+                <div class="form-field grow">
+                    <label for="credential-owner">Owner</label>
+                    <input id="credential-owner" type="text" maxlength="@ClientAccess.MaxOwnerLength" placeholder="Kenway"
+                           aria-invalid="@FieldError.Invalid(OwnerError)"
+                           aria-describedby="@FieldError.DescribedBy("credential-owner-error", OwnerError)"
+                           @ref="_ownerInput" @bind="_owner" @bind:event="oninput" @onblur="() => _issueForm.Touch(OwnerField)" />
+                    <FieldError Id="credential-owner-error" Message="@OwnerError" />
+                </div>
+                <label>
+                    <span>Expires in</span>
+                    <select @bind="_hours">
+                        @foreach (var option in ExpiryOptions)
+                        {
+                            <option value="@option.Hours">@option.Label</option>
+                        }
+                    </select>
+                </label>
+                <label class="grow">
+                    <span>Note (optional)</span>
+                    <input type="text" maxlength="@ClientAccess.MaxNoteLength" @bind="_note" />
+                </label>
+            </div>
+            @RoleEditor(_issueRoles, _issueForm, "issue")
+            <div class="form-button">
+                <button type="submit" class="btn btn-primary">Issue</button>
+            </div>
+        </form>
+    }
+    @if (_issueError != null)
+    {
+        <p class="alert alert-error" role="alert">@_issueError</p>
+    }
+    @if (_newToken != null)
+    {
+        <div class="alert new-key" role="status">
+            <p><strong>Copy this token now.</strong> It is not stored and cannot be shown again.</p>
+            <code class="key">@_newToken</code>
+        </div>
+    }
+</section>
+
+@if (_editing != null)
+{
+    <section class="panel">
+        <h2>Roles of @_editing.Owner</h2>
+        <form novalidate @onsubmit="SaveRoles">
+            @RoleEditor(_editRoles, _editForm, "edit")
+            <div class="form-button">
+                <span class="actions">
+                    <button type="submit" class="btn btn-primary">Save</button>
+                    <button type="button" class="btn btn-quiet" @onclick="CancelEdit">Cancel</button>
+                </span>
+            </div>
+        </form>
+        @if (_editError != null)
+        {
+            <p class="alert alert-error" role="alert">@_editError</p>
+        }
+    </section>
+}
+
+@if (_credentials.Count == 0)
+{
+    <p class="muted empty">No client credentials.</p>
+}
+else
+{
+    <div class="table-wrap">
+        <table class="grid">
+            <thead>
+                <tr>
+                    <th>Owner</th>
+                    <th>Token</th>
+                    <th>Roles</th>
+                    <th>Expires</th>
+                    <th>Last used</th>
+                    <th>Status</th>
+                    <th class="actions-col"></th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var credential in _credentials)
+                {
+                    var now = DateTime.UtcNow;
+                    var connected = Access.GetConnectedClient(credential.Id);
+                    <tr @key="credential.Id" class="@(credential.IsActive(now) ? "" : "row-muted")">
+                        <td>
+                            @credential.Owner
+                            @if (credential.Note != null)
+                            {
+                                <div class="muted">@credential.Note</div>
+                            }
+                        </td>
+                        <td class="mono nowrap">srsc_@(credential.Prefix)_…</td>
+                        <td>
+                            @foreach (var role in credential.Roles)
+                            {
+                                var definition = Access.FindDefinition(role.Id);
+                                <div>
+                                    @(definition?.Name ?? role.Id)
+                                    @if (definition == null)
+                                    {
+                                        <span class="badge badge-quiet" title="The plugin that defines this role isn't loaded, so it does nothing.">plugin not loaded</span>
+                                    }
+                                    @if (role.Fields.Count > 0)
+                                    {
+                                        @* On a line of their own, under the role's name. *@
+                                        <div class="muted">@DescribeFields(definition, role)</div>
+                                    }
+                                </div>
+                            }
+                        </td>
+                        <td class="date"><LocalTime Value="credential.ExpiresAtUtc" /></td>
+                        <td class="date">@if (credential.LastUsedAtUtc.HasValue) { <LocalTime Value="credential.LastUsedAtUtc.Value" /> } else { <text>never</text> }</td>
+                        <td>
+                            @if (credential.IsRevoked)
+                            {
+                                <span class="muted">revoked</span>
+                            }
+                            else if (credential.IsExpired(now))
+                            {
+                                <span class="muted">expired</span>
+                            }
+                            else if (connected != null)
+                            {
+                                <span class="pill pill-ok">CONNECTED</span>
+                            }
+                            else
+                            {
+                                <span>active</span>
+                            }
+                        </td>
+                        <td class="actions-col">
+                            @if (!credential.IsRevoked)
+                            {
+                                <button type="button" class="btn btn-quiet" @onclick="() => StartEdit(credential)">Edit roles</button>
+                                <ConfirmButton Text="Revoke" Question="@(connected != null ? "Revoke and disconnect?" : "Revoke?")"
+                                               ConfirmText="Revoke" OnConfirm="() => Revoke(credential)" />
+                            }
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+}
+
+@code {
+    private static readonly (int Hours, string Label)[] ExpiryOptions =
+    {
+        (1, "1 hour"), (12, "12 hours"), (24, "1 day"), (7 * 24, "7 days"), (30 * 24, "30 days"),
+        (90 * 24, "90 days"), (365 * 24, "365 days")
+    };
+
+    private const string OwnerField = "owner";
+
+    private IReadOnlyList<ClientCredentialRecord> _credentials = Array.Empty<ClientCredentialRecord>();
+    private string _owner;
+    private int _hours = (int)ClientAccess.DefaultLifetime.TotalHours;
+    private string _note;
+    private string _newToken;
+    private string _issueError;
+    private readonly FormState _issueForm = new();
+    private RoleChoices _issueRoles;
+    private ElementReference _ownerInput;
+
+    private ClientCredentialRecord _editing;
+    private RoleChoices _editRoles;
+    private FormState _editForm = new();
+    private string _editError;
+
+    /// <summary>A role to tick in the issue form, from <c>?role=&lt;id&gt;</c> (a plugin page can link here).</summary>
+    [SupplyParameterFromQuery(Name = "role")]
+    public string PreselectRole { get; set; }
+
+    private string OwnerError => _issueForm.Show(OwnerField, ClientAccess.ValidateOwner(_owner));
+
+    // Last used and connected clients change without events; ClientsChanged covers connects and disconnects.
+    protected override bool RefreshEverySecond => false;
+
+    protected override void OnInitialized()
+    {
+        base.OnInitialized();
+        _issueRoles = NewIssueRoles();
+        _credentials = Access.List();
+    }
+
+    protected override void OnLiveRefresh()
+    {
+        _credentials = Access.List();
+    }
+
+    private async Task Issue()
+    {
+        _issueError = null;
+        _issueForm.Submit();
+        if (OwnerError != null || _issueRoles.HasErrors)
+        {
+            _newToken = null;
+            if (OwnerError != null)
+            {
+                await _ownerInput.FocusAsync();
+            }
+
+            return;
+        }
+
+        var result = Access.Issue(_owner, TimeSpan.FromHours(_hours), _note, _issueRoles.ToRoles(), Actor);
+        if (result.Outcome == ClientCredentialOutcome.Done)
+        {
+            _newToken = result.Token;
+            _owner = null;
+            _note = null;
+            _issueRoles = NewIssueRoles();
+            _issueForm.Reset();
+        }
+        else
+        {
+            _newToken = null;
+            _issueError = result.FirstError;
+        }
+
+        _credentials = Access.List();
+    }
+
+    /// <summary>An empty issue form; the role from <c>?role=</c> is ticked when a loaded plugin defines it.</summary>
+    private RoleChoices NewIssueRoles()
+    {
+        var roles = new RoleChoices(Access.Definitions, Array.Empty<ClientRole>());
+        var preselect = PreselectRole?.Trim();
+        if (!string.IsNullOrEmpty(preselect) && Access.FindDefinition(preselect) != null)
+        {
+            roles.Select(preselect, true);
+        }
+
+        return roles;
+    }
+
+    private void StartEdit(ClientCredentialRecord credential)
+    {
+        _editing = credential;
+        _editRoles = new RoleChoices(Access.Definitions, credential.Roles);
+        _editForm = new FormState();
+        _editError = null;
+        _newToken = null;
+    }
+
+    private void CancelEdit()
+    {
+        _editing = null;
+        _editError = null;
+    }
+
+    private void SaveRoles()
+    {
+        _editError = null;
+        _editForm.Submit();
+        if (_editRoles.HasErrors)
+        {
+            return;
+        }
+
+        var result = Access.SetRoles(_editing.Id, _editRoles.ToRoles(), Actor);
+        switch (result.Outcome)
+        {
+            case ClientCredentialOutcome.Done:
+                Toast.Show($"Saved the roles of {_editing.Owner}.");
+                _editing = null;
+                break;
+            case ClientCredentialOutcome.Invalid:
+                _editError = result.FirstError;
+                break;
+            default:
+                Toast.Show($"The credential of {_editing.Owner} is revoked or gone.");
+                _editing = null;
+                break;
+        }
+
+        _credentials = Access.List();
+    }
+
+    private void Revoke(ClientCredentialRecord credential)
+    {
+        var connected = Access.GetConnectedClient(credential.Id) != null;
+        var result = Access.Revoke(credential.Id, Actor);
+        Toast.Show(result.Outcome == ClientCredentialOutcome.Done
+            ? $"Revoked the credential of {credential.Owner}" + (connected ? " and disconnected the client." : ".")
+            : $"The credential of {credential.Owner} was already revoked.");
+        if (_editing?.Id == credential.Id)
+        {
+            _editing = null;
+        }
+
+        _newToken = null;
+        _credentials = Access.List();
+    }
+
+    private static string DescribeFields(ClientRoleDefinition definition, ClientRole role)
+    {
+        return string.Join(", ", role.Fields.Select(field =>
+        {
+            var definitionField = definition?.FindField(field.Key);
+            var value = definitionField?.Kind == ClientRoleFieldKind.Coalition ? CoalitionLabel(field.Value) : field.Value;
+            return (definitionField?.Label ?? field.Key) + ": " + value;
+        }));
+    }
+
+    private static string CoalitionLabel(string value)
+    {
+        return value == ClientRoleField.Allies ? "Allies (Red)" : value == ClientRoleField.Axis ? "Axis (Blue)" : value;
+    }
+
+    private RenderFragment RoleEditor(RoleChoices roles, FormState form, string idPrefix) => __builder =>
+    {
+        <fieldset class="role-editor">
+            <legend>Roles</legend>
+            @foreach (var definition in roles.Definitions)
+            {
+                var roleId = definition.Id;
+                <div class="role-choice">
+                    <label class="role-name">
+                        <input type="checkbox" checked="@roles.IsSelected(roleId)"
+                               @onchange="e => roles.Select(roleId, e.Value is bool on && on)" />
+                        <span>@definition.Name</span>
+                    </label>
+                    @if (!string.IsNullOrWhiteSpace(definition.Description))
+                    {
+                        <span class="muted">@definition.Description</span>
+                    }
+                    @if (roles.IsSelected(roleId) && definition.Fields.Count > 0)
+                    {
+                        <div class="inline-form">
+                            @foreach (var field in definition.Fields)
+                            {
+                                var key = ClientAccess.FieldErrorKey(roleId, field.Key);
+                                var inputId = idPrefix + "-" + roleId + "-" + field.Key;
+                                var error = form.Show(key, roles.Error(definition, field));
+                                <div class="form-field">
+                                    <label for="@inputId">@field.Label@(field.Required ? "" : " (optional)")</label>
+                                    @if (field.Kind == ClientRoleFieldKind.Coalition)
+                                    {
+                                        <select id="@inputId" aria-invalid="@FieldError.Invalid(error)"
+                                                aria-describedby="@FieldError.DescribedBy(inputId + "-error", error)"
+                                                value="@roles.Get(roleId, field.Key)"
+                                                @onchange="e => { roles.Set(roleId, field.Key, e.Value as string); form.Touch(key); }">
+                                            <option value="">Choose…</option>
+                                            <option value="@ClientRoleField.Allies">Allies (Red)</option>
+                                            <option value="@ClientRoleField.Axis">Axis (Blue)</option>
+                                        </select>
+                                    }
+                                    else
+                                    {
+                                        <input id="@inputId" type="text" maxlength="@field.MaxLength"
+                                               aria-invalid="@FieldError.Invalid(error)"
+                                               aria-describedby="@FieldError.DescribedBy(inputId + "-error", error)"
+                                               value="@roles.Get(roleId, field.Key)"
+                                               @oninput="e => roles.Set(roleId, field.Key, e.Value as string)"
+                                               @onblur="() => form.Touch(key)" />
+                                    }
+                                    @if (field.Help != null)
+                                    {
+                                        <span>@field.Help</span>
+                                    }
+                                    <FieldError Id="@(inputId + "-error")" Message="@error" />
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+            @foreach (var role in roles.Unloaded)
+            {
+                var roleId = role.Id;
+                <div class="role-choice">
+                    <label class="role-name">
+                        <input type="checkbox" checked="@roles.IsSelected(roleId)"
+                               @onchange="e => roles.Select(roleId, e.Value is bool on && on)" />
+                        <span>@roleId</span>
+                    </label>
+                    <span class="badge badge-quiet">plugin not loaded</span>
+                    <span class="muted">Kept as it is; it does nothing until its plugin is loaded.</span>
+                </div>
+            }
+        </fieldset>
+    };
+
+    /// <summary>The roles chosen in a form, with their field values.</summary>
+    private sealed class RoleChoices
+    {
+        private readonly HashSet<string> _selected = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, Dictionary<string, string>> _values = new(StringComparer.Ordinal);
+
+        public RoleChoices(IReadOnlyList<ClientRoleDefinition> definitions, IReadOnlyList<ClientRole> current)
+        {
+            Definitions = definitions;
+            Unloaded = current.Where(r => definitions.All(d => d.Id != r.Id)).ToList();
+            foreach (var role in current)
+            {
+                _selected.Add(role.Id);
+                _values[role.Id] = new Dictionary<string, string>(role.Fields, StringComparer.Ordinal);
+            }
+        }
+
+        public IReadOnlyList<ClientRoleDefinition> Definitions { get; }
+
+        /// <summary>Roles on the credential whose plugin isn't loaded.</summary>
+        public IReadOnlyList<ClientRole> Unloaded { get; }
+
+        public bool IsSelected(string roleId) => _selected.Contains(roleId);
+
+        public void Select(string roleId, bool selected)
+        {
+            if (selected)
+            {
+                _selected.Add(roleId);
+            }
+            else
+            {
+                _selected.Remove(roleId);
+            }
+        }
+
+        public string Get(string roleId, string key) =>
+            _values.TryGetValue(roleId, out var fields) && fields.TryGetValue(key, out var value) ? value : null;
+
+        public void Set(string roleId, string key, string value)
+        {
+            if (!_values.TryGetValue(roleId, out var fields))
+            {
+                fields = new Dictionary<string, string>(StringComparer.Ordinal);
+                _values[roleId] = fields;
+            }
+
+            fields[key] = value;
+        }
+
+        public string Error(ClientRoleDefinition definition, ClientRoleField field)
+        {
+            try
+            {
+                return field.Check(Get(definition.Id, field.Key));
+            }
+            catch (Exception)
+            {
+                return $"{field.Label} could not be checked.";
+            }
+        }
+
+        public bool HasErrors => Definitions.Any(d => IsSelected(d.Id) && d.Fields.Any(f => Error(d, f) != null));
+
+        public IReadOnlyList<ClientRole> ToRoles()
+        {
+            var roles = new List<ClientRole>();
+            foreach (var definition in Definitions.Where(d => IsSelected(d.Id)))
+            {
+                roles.Add(new ClientRole(definition.Id, definition.Fields
+                    .Where(f => Get(definition.Id, f.Key) != null)
+                    .ToDictionary(f => f.Key, f => Get(definition.Id, f.Key), StringComparer.Ordinal)));
+            }
+
+            roles.AddRange(Unloaded.Where(r => IsSelected(r.Id)));
+            return roles;
+        }
+    }
+}

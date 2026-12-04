@@ -39,6 +39,7 @@ else
                     <th>Side</th>
                     <th>Pilot</th>
                     <th>Callsign</th>
+                    <th title="Credential owner and roles (Client Access)">Access</th>
                     <th class="num">R1</th>
                     <th class="num">R2</th>
                     <th title="UDP voice-link status">Voice</th>
@@ -54,6 +55,20 @@ else
                         <td><span class="dot dot-@coalition.ToLowerInvariant()" title="@coalition"></span><span class="sr-only">@coalition</span></td>
                         <td>@client.Name</td>
                         <td>@Fallback(client.AssignedCallsign)</td>
+                        <td>
+                            @if (client.ClientSession is SRSClientSession { Credential: { } credential } session)
+                            {
+                                <span>@credential.Owner</span>
+                                @foreach (var role in session.Roles)
+                                {
+                                    <span class="badge badge-quiet">@role.Id</span>
+                                }
+                            }
+                            else
+                            {
+                                <span class="muted">--</span>
+                            }
+                        </td>
                         <td class="num">@ClientAdminPresentation.FormatRadioChannel(client.GameState, 1)</td>
                         <td class="num">@ClientAdminPresentation.FormatRadioChannel(client.GameState, 2)</td>
                         <td>

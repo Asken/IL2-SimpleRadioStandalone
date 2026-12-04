@@ -5,6 +5,7 @@ using System.Security.Claims;
 using System.Text.Json;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Network;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Setting;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Access;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Admin;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Audit;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Events;
@@ -22,7 +23,28 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Api
 
     public sealed record ClientResponse(string Guid, string Name, string Coalition, string Callsign, string Vehicle,
         string Airfield, int Radio1Channel, int Radio2Channel, bool VoiceLink, bool Muted, string TransmittingFrequency,
-        DateTime? LastTransmissionUtc);
+        DateTime? LastTransmissionUtc, IReadOnlyList<string> Roles, string CredentialOwner, long? CredentialId);
+
+    public sealed record ClientRoleRequest(string Id, Dictionary<string, string> Fields);
+
+    public sealed record IssueClientCredentialRequest(string Owner, int? DurationMinutes, string Note,
+        List<ClientRoleRequest> Roles);
+
+    public sealed record SetClientRolesRequest(List<ClientRoleRequest> Roles);
+
+    public sealed record ClientRoleResponse(string Id, string Name, bool Loaded, IReadOnlyDictionary<string, string> Fields);
+
+    public sealed record ClientCredentialResponse(long Id, string Owner, string Prefix, string Note,
+        IReadOnlyList<ClientRoleResponse> Roles, DateTime CreatedAtUtc, string CreatedBy, DateTime ExpiresAtUtc,
+        DateTime? LastUsedAtUtc, DateTime? RevokedAtUtc, string RevokedBy, string Status, string ConnectedClient);
+
+    public sealed record IssuedClientCredentialResponse(ClientCredentialResponse Credential, string Token);
+
+    public sealed record ClientRoleFieldResponse(string Key, string Label, string Help, string Kind, bool Required,
+        int MaxLength);
+
+    public sealed record ClientRoleDefinitionResponse(string Id, string Name, string Description,
+        IReadOnlyList<ClientRoleFieldResponse> Fields);
 
     public sealed record SettingResponse(string Key, string Group, string Label, string Description, string Kind,
         string Value, string Source, bool Locked, bool RequiresRestart);
@@ -87,6 +109,43 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Api
             Write(api.MapPost("/clients/{guid}/unmute", (string guid, ServerAdminService admin, ClaimsPrincipal user) =>
                     admin.SetClientMuted(guid, false, Actor(user)) ? Results.NoContent() : ClientNotFound(guid)))
                 .WithSummary("Unmute a client on the server");
+
+            // Client credentials and roles
+            api.MapGet("/client-roles", (ClientAccess access) => access.Definitions.Select(ToRoleDefinition))
+                .WithSummary("Client roles the loaded plugins define, with the fields each needs");
+            api.MapGet("/client-credentials", (string role, ClientAccess access) =>
+                    access.List()
+                        .Where(c => string.IsNullOrWhiteSpace(role) || c.Roles.Any(r => r.Id == role.Trim()))
+                        .Select(c => ToCredential(c, access)))
+                .WithSummary("Client credentials, newest first, revoked and expired ones included; never the token. " +
+                             "Optional role: only credentials with that role id, e.g. ?role=instructor");
+            api.MapGet("/client-credentials/{id:long}", (long id, ClientAccess access) =>
+                    access.Find(id) is { } credential
+                        ? Results.Ok(ToCredential(credential, access))
+                        : CredentialNotFound(id))
+                .WithSummary("One client credential");
+            Write(api.MapPost("/client-credentials",
+                    (IssueClientCredentialRequest request, ClientAccess access, ClaimsPrincipal user) =>
+                    {
+                        var minutes = request?.DurationMinutes ?? (int)ClientAccess.DefaultLifetime.TotalMinutes;
+                        var result = access.Issue(request?.Owner, TimeSpan.FromMinutes(minutes), request?.Note,
+                            ToRoles(request?.Roles), Actor(user));
+                        return result.Outcome == ClientCredentialOutcome.Done
+                            ? Results.Created($"/api/v1/client-credentials/{result.Credential.Id}",
+                                new IssuedClientCredentialResponse(ToCredential(result.Credential, access), result.Token))
+                            : Results.BadRequest(new ValidationErrorResponse(result.FirstError, result.Errors));
+                    }))
+                .WithSummary("Issue a client credential with its roles; the token is in this response only. " +
+                             "durationMinutes: 60 to 525600, default 43200 (30 days)");
+            Write(api.MapPut("/client-credentials/{id:long}/roles",
+                    (long id, SetClientRolesRequest request, ClientAccess access, ClaimsPrincipal user) =>
+                        CredentialResult(id, access.SetRoles(id, ToRoles(request?.Roles), Actor(user)), access,
+                            Results.Ok)))
+                .WithSummary("Replace a credential's roles; its connected client gets them at once. A role whose " +
+                             "plugin isn't loaded can be kept but not added");
+            Write(api.MapDelete("/client-credentials/{id:long}", (long id, ClientAccess access, ClaimsPrincipal user) =>
+                    CredentialResult(id, access.Revoke(id, Actor(user)), access, _ => Results.NoContent())))
+                .WithSummary("Revoke a client credential; its connected client is disconnected");
 
             // Settings
             api.MapGet("/settings", (ServerAdminService admin) =>
@@ -205,6 +264,55 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Api
             return Results.NotFound(new ErrorResponse($"No connected client {guid}."));
         }
 
+        private static IResult CredentialNotFound(long id)
+        {
+            return Results.NotFound(new ErrorResponse($"No client credential with id {id}."));
+        }
+
+        private static IResult CredentialResult(long id, ClientCredentialResult result, ClientAccess access,
+            Func<ClientCredentialResponse, IResult> done)
+        {
+            switch (result.Outcome)
+            {
+                case ClientCredentialOutcome.Done:
+                    return done(ToCredential(result.Credential, access));
+                case ClientCredentialOutcome.Invalid:
+                    return Results.BadRequest(new ValidationErrorResponse(result.FirstError, result.Errors));
+                case ClientCredentialOutcome.Revoked:
+                    return Results.Json(new ErrorResponse($"Client credential {id} is revoked."),
+                        statusCode: StatusCodes.Status409Conflict);
+                default:
+                    return CredentialNotFound(id);
+            }
+        }
+
+        private static IReadOnlyList<ClientRole> ToRoles(List<ClientRoleRequest> roles)
+        {
+            return (roles ?? new List<ClientRoleRequest>())
+                .Select(r => r == null ? null : new ClientRole(r.Id, r.Fields))
+                .ToList();
+        }
+
+        internal static ClientCredentialResponse ToCredential(ClientCredentialRecord credential, ClientAccess access)
+        {
+            return new ClientCredentialResponse(credential.Id, credential.Owner, credential.Prefix, credential.Note,
+                credential.Roles.Select(role =>
+                {
+                    var definition = access.FindDefinition(role.Id);
+                    return new ClientRoleResponse(role.Id, definition?.Name ?? role.Id, definition != null, role.Fields);
+                }).ToList(),
+                credential.CreatedAtUtc, credential.CreatedBy, credential.ExpiresAtUtc, credential.LastUsedAtUtc,
+                credential.RevokedAtUtc, credential.RevokedBy, credential.Status(DateTime.UtcNow),
+                access.GetConnectedClient(credential.Id));
+        }
+
+        private static ClientRoleDefinitionResponse ToRoleDefinition(ClientRoleDefinition role)
+        {
+            return new ClientRoleDefinitionResponse(role.Id, role.Name, role.Description,
+                role.Fields.Select(f => new ClientRoleFieldResponse(f.Key, f.Label, f.Help, f.Kind.ToString(),
+                    f.Required, f.MaxLength)).ToList());
+        }
+
         private static IResult CoalitionNotFound(string coalition)
         {
             return Results.NotFound(new ErrorResponse($"Unknown coalition {coalition}; use allies or axis."));
@@ -242,13 +350,17 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Api
 
         private static ClientResponse ToClient(SRClient client)
         {
+            var session = client.ClientSession as SRSClientSession;
+            var credential = session?.Credential;
             return new ClientResponse(client.ClientGuid, client.Name,
                 ClientAdminPresentation.GetCoalitionName(client.Coalition), Blank(client.AssignedCallsign),
                 Blank(client.AssignedVehicle), Blank(client.AssignedAirfield),
                 ClientAdminPresentation.GetRadioChannel(client.GameState, 1),
                 ClientAdminPresentation.GetRadioChannel(client.GameState, 2), client.VoipPort != null, client.Muted,
                 client.TransmittingFrequency,
-                client.LastTransmissionReceived == default ? null : client.LastTransmissionReceived.ToUniversalTime());
+                client.LastTransmissionReceived == default ? null : client.LastTransmissionReceived.ToUniversalTime(),
+                (session?.Roles ?? Array.Empty<ClientRole>()).Select(r => r.Id).ToList(), credential?.Owner,
+                credential?.Id);
         }
 
         internal static SettingResponse ToSetting(SettingDefinition definition, SettingValue value)

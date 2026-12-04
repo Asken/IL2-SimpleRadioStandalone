@@ -4,21 +4,61 @@
 
 ### Added
 
+- Web server: **Client Access** issues client credentials: tokens that give an SRS client roles, such as an instructor with a squadron and a coalition. Roles and the rules that use them come from plugins. A client sends its token as `Auth` in its first message and gets an `AuthResult` back: its roles when accepted, or why it was refused or disconnected. Clients without a token, such as the stock client, connect exactly as before. Revoking a credential, or its expiry, disconnects its client. Five wrong tokens for a credential in a minute lock it for a minute; 30 unknown tokens from one address in a minute lock that address for unknown tokens only. The **Clients** page shows each client's credential and roles, and the REST API adds `/api/v1/client-credentials` and `/api/v1/client-roles`.
+- Web server: plugins built against `IL2-SRS-Server-Abstractions` 1.1.0 can define client roles (`AddClientRoles`), add admission rules that allow, flag or refuse a client (`AddClientAdmissionRule`), and look up a connected client's roles (`IClientRoles`).
+
+### Fixed
+
+- Web server: a client can only change itself. Before, any connection could rename another client or change its coalition or radios by naming its id, and anyone could send or receive voice as another client from anywhere. Now updates for another client's id are dropped, an id that is already connected is refused from another address, and voice and UDP pings for an id are only accepted from the address of the client that connected with it. A client that reconnects from the same address takes its id over and the old connection is closed. Banned addresses are kept off voice too.
+
+## IL2-SRS 1.0.6.0-beta.1
+
+### Added
+
+- Client: each player in the Pilot Roster has a mute button at the end of the row. Click it to stop hearing that player on every radio; the speaker turns red with a cross. Click again to hear them again. Mutes last until you close SRS.
+- Client: the volume sliders on the radio overlay can follow a joystick axis, such as a throttle slider or rotary. Controls has **Radio 1 Volume (Axis)**, **Radio 2 Volume (Axis)** and **Intercom Volume (Axis)**: press **Set** and move the axis you want. If no axis moves within 5 seconds, or no game controller is connected, **Set** stops waiting and shows "No axis moved". Tick **Invert axis** if the volume goes the wrong way. The slider follows the axis whenever the axis moves, so you can still drag it with the mouse in between. Each axis sets the volume of its radio, whichever channel that radio is on. Any axis Windows lists for a game controller works: sticks, throttles, pedals, wheels, gamepads and knobs on button boxes. If SRS doesn't see a device, switch on **Allow More Input Devices** and restart SRS.
+- Client: Controls has **Volume Up** and **Volume Down** for Radio 1, Radio 2 and the Intercom. Each press moves that radio's volume by 5%, so a key, a button or a rotary encoder that sends button presses can set the volume. A volume between steps, set with an axis or the slider, moves to the next whole step.
+- The ⚙ button at the right end of the tab strip opens a layout editor for the main window: add, rename, delete and reorder tabs, move panels between tabs, put two panels side by side or give each its own row, and hide panels you don't use. **Reset layout** goes back to the default. Every row has a small arrow in its top-right corner that collapses or expands it, and SRS remembers which rows are collapsed. The window fits the tab shown: a tab with fewer panels, or with rows collapsed, makes it shorter, and full tabs such as Settings get your normal height back. You can still drag it smaller. The Classic theme keeps its fixed layout, with no ⚙ and only the Server and Overlays arrow.
+- Settings › **VU Meter** has an **LED** choice: realistic LED bargraph meters with peak hold instead of the analogue dials. The Microphone and Speakers panels shrink to fit them.
+- The radio overlay shows **IL-2 IS FULLSCREEN** when IL-2 is set to fullscreen, because the overlay can't appear over the game in that mode. Hover over it for how to fix it.
+- Client: a **Text size** setting in Global Settings (100%, 110%, 120% or 130%) makes the text and controls larger, for high-resolution monitors. It applies at once to the main window, the layout editor, server settings, the profile dialog, telemetry diagnostics, the client list and the pilot roster. The radio overlay is not affected; resize it by dragging its corner.
+- Pilot Roster: an airfield of `Air start` (or `Air spawn`, `In air`) shows as **AST**, so a server's roster file can mark pilots who spawned in the air. Before, it showed as `AIR`, the code for Airaines.
 - Web server: **Integrations** post to Discord or send an HTTP request when something happens on the server, for example a pilot joining or the server starting. Conditions narrow them down, for example to one coalition, and messages are templates with a live preview. A Discord integration can keep updating one message, such as a pinned server status. Runs are queued, retried if allowed and listed under **Runs**. The REST API adds `/api/v1/integrations`.
 - Web server: **plugins** add pages, API endpoints and event handling without changing the server. Integrations are the first plugin and are included in the Docker image and the Windows build. The **Plugins** page and `GET /api/v1/plugins` show what loaded. Copy other plugins into `plugins` in the data folder; only install plugins you trust.
 - Web server: `SRS_TRUSTED_PROXIES` names the reverse proxy in front of the admin UI. Failed logins are then limited and logged per browser rather than for the proxy, and the login cookie is marked secure when the proxy serves HTTPS.
 
 ### Changed
 
+- Client on Linux (Proton or Wine): `clientlog.txt` is much shorter. Three harmless Wine warnings (the microphone can't be unmuted, SRS uses its own audio resampler, and there are no text-to-speech voices) are now logged once per run instead of on every microphone start or announcement, and without stack traces.
+- Client: panels are spaced evenly on every tab: the same small gap separates them from each other, from the tab strip and from the window edges, as on the Controls tab. Side-by-side panels no longer touch. The Settings scroll bar only appears when the tab doesn't fit.
+- Client: the layout editor no longer blocks the main window, so you can keep using SRS while it is open. Pressing ⚙ again brings the open editor to the front.
+- Client: in the layout editor, **Other panels** (formerly Hidden panels) also lists the panels on other tabs, so **Add to this tab** can bring a panel from any tab to the one selected. A panel taken from a pair leaves its partner on a row of its own.
+- Client: a row of the main window can hold up to three panels. In the layout editor, **Join with row below** and **Split row** replace Pair and Unpair, and **Fit to content** makes a panel only as wide as its controls, leaving the rest of the row to its neighbours. Drag the gap between two panels to resize them; double-click it to make them equal again.
+- Client: the Help & About panel fits its content like the other panels, so the Help tab is only as tall as its text and buttons. Before, it filled the window's full height. Only Controls still fills its tab.
+- Client: panels in the military themes leave less empty space at the left and right of their content (8 units instead of 22), so controls in a narrow panel are cut off later. The Profile panel also lost its extra side margins.
+- Client: in a narrow Audio Options panel the labels use all the width the switches don't need, so a long label is cut off much later. In RCI Controller the labels take only the width they need and the access-code box gets the rest.
+- Client: the tabs at the top of the main window are more compact, with smaller lettering, and still fit their names in every language.
+- Client: the main window can be made narrower, down to 400 pixels. The Settings labels share the width with their switches, the Controls table scrolls sideways when it doesn't fit, and the status bar moves its right-hand part to a second line.
+- Client: the Combat Box RCI status moved from a box under Overlays to its own bar just above the status bar, so it shows on every tab. It appears only while connected to Combat Box (`srs.combatbox.net`). It uses the status bar's lamp and lettering.
+- Server: a new `server.cfg` no longer gets an empty `[External AWACS Mode Settings]` section. It was left over from DCS-SRS and did nothing; IL-2 SRS takes each player's side from the game, and **Coalition Security** keeps the sides apart. An existing section is ignored.
+- Client: removed leftover External AWACS Mode code from DCS-SRS, including a startup check for an AWACS overlay window that IL-2 SRS doesn't have.
 - Web server: panels in the IL-2 SRS theme have worn paint, with scratches, grime and dirt along the edges, and the whole theme uses the panels' olive grey.
 - Web server: confirmations such as "Saved Channel Limit." appear as a toast at the top of the page for a few seconds, instead of a line above the page content. Plugins can show them too.
 - Web server: on a phone, the menu is a dropdown at the top of the page, and the Integrations pages show a card per item.
 - Web server: the admin page reloads by itself when its session has expired.
 - Web server: changing the admin password signs out every browser that logged in with the old one.
 - Web server: banning a client disconnects every client from that IP address, as banning the address directly already did.
+- Web server: `Install-WindowsService.ps1` installs the server in `C:\Program Files\IL2-SRS\<service>` and keeps its data in `C:\ProgramData\IL2-SRS\<service>`, which only Administrators and SYSTEM can open. The service runs as SYSTEM and loads its program and plugins from these folders; in folders such as `C:\IL2-SRS\app`, any signed-in Windows user could change them. To update, run the new release's script. An existing install's data is copied to the new folder, except plugins you added yourself, which you copy again from their download. Delete the old folders once the service works, since the old data folder still holds the admin password.
+- Web server: a plugin's background service that fails to start or stops with an error is logged, and the server keeps running without it. Before, a damaged `integrations.db` could stop the whole SRS server.
+- Web server: changing an integration's URL needs its stored headers entered again or cleared, so a stored `Authorization` header is never sent to a new address.
+- Web server: each integration keeps at most 1,000 runs waiting, and a run a service keeps asking to wait (HTTP 429) fails after an hour. Before, a busy event on a rate-limited service could grow `integrations.db` without limit.
 
 ### Fixed
 
+- Client: the Pilot Roster's "only available on servers that provide Pilot Roster data" message is no longer cut off when the roster window was last short; the window grows to fit it.
+- Client on Linux (Proton or Wine): your voice is sent again. Wine's audio resampler rejected the microphone format, so capture kept restarting and nothing was transmitted on radio or intercom, and the audio test stayed silent. SRS now switches to its own resampler when that happens.
+- Client: the Profile panel's four buttons wrap onto a second line in a narrow panel, instead of being cut off at both ends.
+- Client: a Classic theme written as `Theme="Classic"` (with quotes) in `global.cfg` now loads the full Classic look, instead of Classic colours on the military controls.
 - Web server: an address that doesn't exist shows the **Page not found** page with a link to the dashboard, instead of an empty page.
 - Web server: two bans added at the same moment could leave one of them out of the list checked when clients connect, until the next ban change.
 - Web server: a plugin that failed while setting up could still run part of itself, such as a background task. It now leaves nothing behind.
@@ -31,6 +71,8 @@
 - Integrations: double-clicking **Create integration** no longer creates the integration twice.
 - Integrations: a run interrupted by a server restart no longer uses up one of its retries. A run interrupted a second time fails instead of running again, so one that stops the server can't run on every start; **Run again** retries it.
 - Integrations: the template preview shows this server's name and admin URL, as test and real runs do, instead of the example ones.
+- Web server: the Docker image is built on .NET 10.0.15 with patched openssl, zlib and musl, fixing the vulnerabilities scanners reported in .NET 10.0.12 and 10.0.14 (among them critical HTTP request smuggling issues), openssl, zlib and musl.
+- Web server: the Windows download includes at least .NET 10.0.15, whichever .NET SDK builds it. Before, it shipped the runtime of the build machine's SDK, which could be an older patch with known vulnerabilities (10.0.14 for 1.0.5.1).
 
 ### Compatibility
 

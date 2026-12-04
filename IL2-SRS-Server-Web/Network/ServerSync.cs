@@ -8,6 +8,7 @@ using System.Threading;
 using Ciribob.IL2.SimpleRadio.Standalone.Common;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Network;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Setting;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Access;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Settings;
 using NetCoreServer;
 using NLog;
@@ -22,22 +23,26 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
 
         private readonly ConcurrentDictionary<string, SRClient> _clients;
         private readonly ServerEvents _events;
+        private readonly ClientAccess _access;
 
         internal ServerEvents Events => _events;
 
         private readonly ServerSettingsStore _serverSettings;
         private readonly CombatBoxCallsignProvider _callsignProvider;
         private readonly object _callsignRefreshLock = new object();
+        // Registering a guid and taking one over from a dead connection happen one at a time.
+        private readonly object _registrationLock = new object();
         private bool? _lastBroadcastPilotRosterAvailability;
         private Timer _callsignRefreshTimer;
 
 
         public ServerSync(ConcurrentDictionary<string, SRClient> connectedClients, BanStore banList,
-            ServerEvents events, int port) : base(IPAddress.Any, port)
+            ServerEvents events, ClientAccess access, int port) : base(IPAddress.Any, port)
         {
             _clients = connectedClients;
             _banList = banList;
             _events = events;
+            _access = access;
             _serverSettings = ServerSettingsStore.Instance;
             _callsignProvider = new CombatBoxCallsignProvider(_serverSettings);
 
@@ -85,9 +90,17 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             if ((state != null) && (state.SRSGuid != null))
             {
 
-                //removed
-                SRClient client;
-                _clients.TryRemove(state.SRSGuid, out client);
+                // Removed only if this connection still owns the guid; a reconnect may have taken it over.
+                SRClient client = null;
+                if (_clients.TryGetValue(state.SRSGuid, out var registered) &&
+                    ReferenceEquals(registered.ClientSession, state) &&
+                    _clients.TryRemove(new KeyValuePair<string, SRClient>(state.SRSGuid, registered)))
+                {
+                    client = registered;
+                }
+
+                // Its credential is free again; its roles are gone only if the client left.
+                _access.Release(state, state.SRSGuid, client != null);
 
                 if (client != null)
                 {
@@ -103,6 +116,11 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             }
             else
             {
+                if (state != null)
+                {
+                    _access.Release(state, null, false);
+                }
+
                 Logger.Info("Removed Disconnected Unknown Client");
             }
 
@@ -122,9 +140,28 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                     return;
                 }
 
+                // A connection speaks only for the guid it registered; anything about another client is dropped.
+                if (state.SRSGuid != null &&
+                    !string.Equals(message.Client.ClientGuid, state.SRSGuid, StringComparison.Ordinal))
+                {
+                    if (!state.ReportedForeignGuid)
+                    {
+                        state.ReportedForeignGuid = true;
+                        Logger.Warn($"Ignoring {message.MsgType} for client {message.Client.ClientGuid} from the connection of {state.SRSGuid} ({state.RemoteAddress}); further ones are dropped without logging");
+                    }
+
+                    return;
+                }
+
                 if (!HandleConnectedClient(state, message))
                 {
                     Logger.Info($"Invalid Client - disconnecting {state.SRSGuid}");
+                    return;
+                }
+
+                if ((message.MsgType == NetworkMessage.MessageType.UPDATE ||
+                     message.MsgType == NetworkMessage.MessageType.RADIO_UPDATE) && !AdmitChange(state, message))
+                {
                     return;
                 }
 
@@ -161,8 +198,51 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
 
         private bool HandleConnectedClient(SRSClientSession state, NetworkMessage message)
         {
+            if (state.SRSGuid != null)
+            {
+                return true;
+            }
+
+            lock (_registrationLock)
+            {
+                return RegisterClient(state, message);
+            }
+        }
+
+        /// <summary>
+        /// Registers the guid of a connection's first message to that connection. A guid already connected is
+        /// taken over from a connection at the same address (the client reconnected before the server noticed the
+        /// old connection had gone) and refused from any other address. The client's credential and the admission
+        /// rules are checked before anyone hears of it.
+        /// </summary>
+        private bool RegisterClient(SRSClientSession state, NetworkMessage message)
+        {
             var srClient = message.Client;
-            if (!_clients.ContainsKey(srClient.ClientGuid))
+            if (string.IsNullOrEmpty(srClient.ClientGuid))
+            {
+                Logger.Warn($"Ignoring {message.MsgType} message without a client guid from {state.RemoteAddress}");
+                state.Auth = null;
+                return false;
+            }
+
+            SRSClientSession takeover = null;
+            if (_clients.TryGetValue(srClient.ClientGuid, out var existing) &&
+                existing.ClientSession is SRSClientSession owner && !ReferenceEquals(owner, state))
+            {
+                if (!Equals(owner.RemoteAddress, state.RemoteAddress))
+                {
+                    Logger.Warn($"Disconnecting {state.RemoteAddress}: client {srClient.ClientGuid} is already connected from another address");
+                    _events.PublishConnectionRejected(state.RemoteAddress?.ToString(),
+                        "client id already connected from another address");
+                    state.Auth = null;
+                    state.Disconnect();
+                    return false;
+                }
+
+                // The same client again; its old connection is closed once this one is admitted.
+                takeover = owner;
+            }
+
             {
                 var clientIp = (IPEndPoint)state.Socket.RemoteEndPoint;
                 if (message.Version == null)
@@ -202,6 +282,24 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                     return false;
                 }
 
+                // Credential and admission rules: a refused client is disconnected before the SYNC reply and
+                // before other clients are told about it.
+                var admission = _access.Admit(state, srClient, takeover);
+                if (!admission.Allowed)
+                {
+                    state.Disconnect();
+                    return false;
+                }
+
+                if (takeover != null)
+                {
+                    // The old connection is dropped without announcing a disconnect, since the client stays
+                    // connected.
+                    Logger.Info($"Client {srClient.ClientGuid} reconnected from {state.RemoteAddress}; closing its previous connection");
+                    takeover.SRSGuid = null;
+                    takeover.Disconnect();
+                }
+
                 srClient.ClientSession = state;
                 srClient.AssignedCallsign = _callsignProvider.GetAssignedCallsign(srClient.Name, srClient.Coalition);
                 srClient.AssignedVehicle = _callsignProvider.GetAssignedVehicle(srClient.Name, srClient.Coalition);
@@ -211,13 +309,36 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 _clients[srClient.ClientGuid] = srClient;
 
                 state.SRSGuid = srClient.ClientGuid;
+                state.Client = srClient;
                 Logger.Debug($"Client connected: {state.SRSGuid} ({srClient.Name}) from {clientIp}");
 
                 _events.PublishClientConnected(srClient, clientIp.Address.ToString());
+                _access.PublishAdmitted(srClient, state.RemoteAddress?.ToString(), admission);
                 _events.PublishClientsChanged();
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// Runs the admission rules on an UPDATE or RADIO_UPDATE that changes the client's name or coalition,
+        /// before it is applied. A refused change disconnects the client without being applied or sent to others.
+        /// </summary>
+        private bool AdmitChange(SRSClientSession state, NetworkMessage message)
+        {
+            if (!_clients.TryGetValue(message.Client.ClientGuid, out var client) || client == null ||
+                ReferenceEquals(client, message.Client))
+            {
+                return true;
+            }
+
+            if (_access.AdmitChange(state, client, message.Client.Name, message.Client.Coalition))
+            {
+                return true;
+            }
+
+            state.Disconnect();
+            return false;
         }
 
         private void HandleServerSettingsMessage()
@@ -439,7 +560,10 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 Version = ReleaseMetadata.Version
             };
 
-            session.Send(replyMessage.Encode());
+            // A client that sent Auth learns what came of it in its SYNC reply; others get the reply as always.
+            var reply = replyMessage.Encode();
+            var authResult = session.TakePendingAuthResult();
+            session.Send(authResult == null ? reply : ClientAuthResult.AppendTo(reply, authResult));
 
             //send update to everyone
             //Remove Client Radio Info
@@ -576,6 +700,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 DisconnectAll();
                 Stop();
                 _clients.Clear();
+                _access.ReleaseAll();
             }
             catch (Exception ex)
             {

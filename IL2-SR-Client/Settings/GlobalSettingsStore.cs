@@ -50,8 +50,6 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Settings
         PilotRosterY,
         PilotRosterWidth,
         PilotRosterHeight,
-        AwacsX,
-        AwacsY,
         MicAudioOutputDeviceId,
 
         ClientIdLong,
@@ -87,6 +85,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Settings
         Language,
         Theme,
         VuMeterStyle,
+        TextSize, // percent, see UiScale
         ThreeDEffectsEnabled,
 
         CommunityRecommendedSettingsChoice,
@@ -100,7 +99,14 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Settings
         // RCI Controller mode (see RciControllerMode): switched on in Settings, unlocked by a personal access
         // code from the Combat Box RCI dashboard.
         RciControllerEnabled,
-        RciAccessCode
+        RciAccessCode,
+
+        // General-tab sections collapsed with their arrows.
+        ServerOverlaysCollapsed,
+        FavouritesCollapsed,
+
+        // The main window's tabs, rows and collapsed rows outside Classic (see CustomLayout).
+        CustomLayout
     }
 
     public enum InputBinding
@@ -246,6 +252,28 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Settings
         ToggleRadio2Mute = 147,
         ModifierToggleRadio2Mute = 247,
 
+        Radio1VolumeAxis = 148,
+        Radio2VolumeAxis = 149,
+        IntercomVolumeAxis = 150,
+
+        Radio1VolumeUp = 151,
+        ModifierRadio1VolumeUp = 251,
+
+        Radio1VolumeDown = 152,
+        ModifierRadio1VolumeDown = 252,
+
+        Radio2VolumeUp = 153,
+        ModifierRadio2VolumeUp = 253,
+
+        Radio2VolumeDown = 154,
+        ModifierRadio2VolumeDown = 254,
+
+        IntercomVolumeUp = 155,
+        ModifierIntercomVolumeUp = 255,
+
+        IntercomVolumeDown = 156,
+        ModifierIntercomVolumeDown = 256,
+
     }
 
 
@@ -360,6 +388,9 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Settings
         {
             {GlobalSettingsKeys.AutoConnectPrompt.ToString(), "false"},
             {GlobalSettingsKeys.AutoConnectMismatchPrompt.ToString(), "true"},
+            {GlobalSettingsKeys.ServerOverlaysCollapsed.ToString(), "false"},
+            {GlobalSettingsKeys.FavouritesCollapsed.ToString(), "false"},
+            {GlobalSettingsKeys.CustomLayout.ToString(), ""},
             {GlobalSettingsKeys.RadioOverlayTaskbarHide.ToString(), "false"},
             {GlobalSettingsKeys.AutoStartRadioOverlay.ToString(), "true"},
             {GlobalSettingsKeys.AutoStartPilotRoster.ToString(), "false"},
@@ -409,9 +440,6 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Settings
             {GlobalSettingsKeys.PilotRosterWidth.ToString(), "560"},
             {GlobalSettingsKeys.PilotRosterHeight.ToString(), "420"},
 
-            {GlobalSettingsKeys.AwacsX.ToString(), "300"},
-            {GlobalSettingsKeys.AwacsY.ToString(), "300"},
-
         //    {GlobalSettingsKeys.CliendIdShort.ToString(), ShortGuid.NewGuid().ToString()},
             {GlobalSettingsKeys.ClientIdLong.ToString(), Guid.NewGuid().ToString()},
 
@@ -444,6 +472,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Settings
             {GlobalSettingsKeys.Language.ToString(), "" },
             {GlobalSettingsKeys.Theme.ToString(), "Bakelite" },
             {GlobalSettingsKeys.VuMeterStyle.ToString(), "Auto" },
+            {GlobalSettingsKeys.TextSize.ToString(), "100" },
             {GlobalSettingsKeys.ThreeDEffectsEnabled.ToString(), "true" },
             {GlobalSettingsKeys.CommunityRecommendedSettingsChoice.ToString(), "" },
 
