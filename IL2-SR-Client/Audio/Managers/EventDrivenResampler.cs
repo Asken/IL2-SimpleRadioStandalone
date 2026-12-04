@@ -4,13 +4,16 @@ using NAudio.Dmo;
 using NAudio.Dsp;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
+using NLog;
 
 namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Audio.Managers
 {
 
     public class EventDrivenResampler
     {
-        private readonly bool windowsN;
+        private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
+        private static bool _dmoRejectionLogged;
+        private bool windowsN;
         private ResamplerDmoStream dmoResampler;
 
         private WaveFormat input;
@@ -35,16 +38,34 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Audio.Managers
             }
 
 
-            if (windowsN)
+            if (!this.windowsN)
+            {
+                try
+                {
+                    dmoResampler = new ResamplerDmoStream(buf, output);
+                }
+                catch (ArgumentException ex)
+                {
+                    // Wine/Proton can create the DMO resampler but it rejects the microphone format.
+                    // Logged once per run: it repeats on every capture start and the stack trace says nothing.
+                    if (!_dmoRejectionLogged)
+                    {
+                        _dmoRejectionLogged = true;
+                        Logger.Warn($"DMO resampler rejected {input.Encoding} {input.BitsPerSample}-bit {input.Channels}ch {input.SampleRate}Hz ({ex.Message.Split('\n')[0].Trim()}) - using inbuilt resampler");
+                    }
+
+                    this.windowsN = true;
+                }
+            }
+
+            if (this.windowsN)
             {
                 mediaFoundationResampler = new WdlResamplingSampleProvider(buf.ToSampleProvider(), output.SampleRate);
                 waveOut = mediaFoundationResampler.ToMono().ToWaveProvider16();
             }
-            else
-            {
-                dmoResampler = new ResamplerDmoStream(buf,output);
-            }
         }
+
+        public bool UsesInbuiltResampler => windowsN;
 
         private byte[] ResampleBytesDMO(byte[] inputByteArray, int length)
         {

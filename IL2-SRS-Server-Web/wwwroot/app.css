@@ -448,6 +448,13 @@ input[type=text], input[type=search], input[type=password], input[type=number], 
 .filters label, .inline-form label { display: flex; flex-direction: column; gap: .2rem; font-size: .8rem; color: var(--muted); }
 .inline-form .grow { flex: 1 1 220px; }
 
+/* Client Access: the roles of a credential, each with its fields. */
+.role-editor { border: 0; margin: 0 0 1rem; padding: 0; min-width: 0; }
+.role-editor legend { padding: 0; margin-bottom: .4rem; font-size: .8rem; color: var(--muted); }
+.role-choice { display: flex; flex-wrap: wrap; gap: .25rem .6rem; align-items: baseline; padding: .4rem 0; border-top: 1px solid var(--border); }
+.role-choice > .inline-form { flex-basis: 100%; margin: .3rem 0 0 1.5rem; }
+.inline-form label.role-name, .role-name { flex-direction: row; align-items: center; gap: .4rem; font-size: .95rem; color: var(--text); }
+
 /* Fields with an error under them. Inline forms align to the top so a field's error doesn't move its
    neighbours; .form-button gives the button an empty label line so it lines up with the inputs. */
 .inline-form { align-items: flex-start; }
