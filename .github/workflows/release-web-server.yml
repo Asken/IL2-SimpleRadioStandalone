@@ -1,0 +1,79 @@
+name: Release web server
+
+# Pushing a tag web-v<version>-asken.<n> (version from ReleaseMetadata.cs) on a master commit
+# tests the web server, builds the self-contained Windows zip and creates a draft release.
+# Publish the draft on GitHub after reading it.
+
+on:
+  push:
+    tags: ["web-v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TAG: ${{ github.ref_name }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag
+        run: |
+          $version = python .github/scripts/web_server_release.py check $env:TAG
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          git merge-base --is-ancestor HEAD origin/master
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error::$env:TAG is not on master"; exit 1 }
+          $existing = gh release view $env:TAG --json tagName 2>$null
+          if ($existing) { Write-Output "::error::A release for $env:TAG already exists"; exit 1 }
+          "VERSION=$version" >> $env:GITHUB_ENV
+          "ZIP=IL2-SRS-Server-Web-$version-win-x64.zip" >> $env:GITHUB_ENV
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Test the web server
+        run: |
+          dotnet test --project IL2-SRS-Server-Web.Tests/IL2-SRS-Server-Web.Tests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          dotnet test --project Plugins/IL2-SRS-Plugin-Integrations.Tests/IL2-SRS-Plugin-Integrations.Tests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Build the Windows zip
+        run: |
+          dotnet publish IL2-SRS-Server-Web/IL2-SRS-Server-Web.csproj -c Release -r win-x64 --self-contained -o publish/IL2-SRS
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($file in 'IL2-SRS-Server.exe', 'Install-WindowsService.ps1', 'plugins/IL2-SRS-Plugin-Integrations/IL2-SRS-Plugin-Integrations.dll') {
+            if (-not (Test-Path "publish/IL2-SRS/$file")) { Write-Output "::error::The build has no $file"; exit 1 }
+          }
+          Compress-Archive -Path publish/IL2-SRS/* -DestinationPath $env:ZIP
+
+      - name: Write the release notes
+        run: |
+          python .github/scripts/web_server_release.py notes $env:TAG $env:ZIP release-notes.md
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-Content release-notes.md
+
+      - name: Create the draft release
+        run: |
+          gh release create $env:TAG $env:ZIP --draft --verify-tag --title "IL2-SRS web server $env:VERSION" --notes-file release-notes.md
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+        env:
+          GH_TOKEN: ${{ github.token }}
