@@ -31,7 +31,9 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Common.Setting
         DSERVER_RCON_USERNAME,
         DSERVER_RCON_PASSWORD,
         SERVER_NAME,
-        PUBLIC_ADMIN_URL
+        PUBLIC_ADMIN_URL,
+        // Computed by a server that checks RCI controllers (one with the rci role); never stored.
+        RCI_AVAILABLE
     }
 
     public class DefaultServerSettings

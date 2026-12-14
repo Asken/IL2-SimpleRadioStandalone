@@ -43,6 +43,17 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
 
         public static readonly ClientRoleDefinition Observer = new("observer", "Observer", "Watches.");
 
+        /// <summary>Shown to every client, like the RCI plugin's controller role.</summary>
+        public static readonly ClientRoleDefinition Rci = new("rci", "RCI controller", "Controls a coalition.",
+            new ClientRoleField("codename", "Codename"),
+            new ClientRoleField("coalition", "Coalition", ClientRoleFieldKind.Coalition))
+        {
+            Visible = true
+        };
+
+        public static ClientRole RciRole(string codename = "RUDY", string coalition = "1") =>
+            new("rci", new Dictionary<string, string> { ["codename"] = codename, ["coalition"] = coalition });
+
         public static ClientRole InstructorRole(string squadron = "Kenway", string coalition = "1") =>
             new("instructor", new Dictionary<string, string> { ["squadron"] = squadron, ["coalition"] = coalition });
 
@@ -367,7 +378,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
                 "--SRS_SERVER_PORT=" + _srsPort
             }), builder =>
             {
-                builder.Services.AddClientRoles(TestRoles.Instructor, TestRoles.Observer);
+                builder.Services.AddClientRoles(TestRoles.Instructor, TestRoles.Observer, TestRoles.Rci);
                 builder.Services.AddClientAdmissionRule<NameRule>();
                 builder.Services.AddClientAdmissionRule<InstructorNameRule>();
             });
@@ -426,6 +437,93 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
             Assert.Null(Access.List().Single().LastUsedAtUtc);
             Access.FlushLastUsed(DateTime.UtcNow);
             Assert.NotNull(Access.List().Single().LastUsedAtUtc);
+        }
+
+        [Fact]
+        public async Task OnlyVisibleRolesAreInTheAccountEveryClientSees()
+        {
+            var token = Issue("Kenway", TestRoles.InstructorRole(), TestRoles.RciRole());
+            using var watcher = await Connect(WatcherGuid, "Watcher", 1);
+
+            using var pilot = await Connect(PilotGuid, "RUDY", 1, token);
+
+            var account = Client(PilotGuid).Account;
+            var role = Assert.Single(account.Roles);
+            Assert.Equal("rci", role.Id);
+            Assert.Equal("RUDY", role.Get("codename"));
+            Assert.Equal("1", role.Get("coalition"));
+
+            // Other clients hear of it with the client; the hidden instructor role, the owner and the token never go.
+            var update = (await watcher.ReadAvailable()).Last(m => Mentions(m, PilotGuid));
+            var sent = update.GetProperty("Client").GetProperty("Account").GetProperty("Roles");
+            Assert.Equal("rci", Assert.Single(sent.EnumerateArray()).GetProperty("Id").GetString());
+            Assert.DoesNotContain(watcher.Raw, line => line.Contains("instructor", StringComparison.Ordinal) ||
+                                                       line.Contains("Kenway", StringComparison.Ordinal) ||
+                                                       line.Contains(token, StringComparison.Ordinal));
+
+            // A client connecting later gets it in its SYNC reply.
+            using var other = await Connect(OtherGuid, "Hartmann", 2);
+            var listed = other.SyncReply.GetProperty("Clients").EnumerateArray()
+                .Single(c => c.GetProperty("ClientGuid").GetString() == PilotGuid);
+            Assert.Equal("RUDY", listed.GetProperty("Account").GetProperty("Roles")[0].GetProperty("Fields")
+                .GetProperty("codename").GetString());
+
+            // And the RCI bar is shown on this server.
+            Assert.Equal("True", other.SyncReply.GetProperty("ServerSettings").GetProperty("RCI_AVAILABLE").GetString());
+        }
+
+        [Fact]
+        public async Task AnAccountAClientSendsIsNeverKeptOrPassedOn()
+        {
+            const string claim = ",\"Account\":{\"Roles\":[{\"Id\":\"rci\",\"Fields\":{\"codename\":\"FAKE\",\"coalition\":\"1\"}}]}";
+            using var watcher = await Connect(WatcherGuid, "Watcher", 1);
+
+            // Without a credential: claimed in the SYNC, in an UPDATE and in a RADIO_UPDATE.
+            var pilot = await Open();
+            await pilot.Send(Sync(PilotGuid, "FAKE___RCI", 1).Replace("\"Coalition\":1}", "\"Coalition\":1" + claim + "}"));
+            await WaitFor(() => Client(PilotGuid) != null);
+            Assert.Null(Client(PilotGuid).Account);
+            await pilot.Send(Update(0, PilotGuid, "FAKE___RCI", 1).Replace("\"Coalition\":1}", "\"Coalition\":1" + claim + "}"));
+            await pilot.Send(Update(3, PilotGuid, "FAKE___RCI two", 1).Replace("\"Coalition\":1}", "\"Coalition\":1" + claim + "}"));
+            await WaitFor(() => Client(PilotGuid)?.Name == "FAKE___RCI two");
+            Assert.Null(Client(PilotGuid).Account);
+
+            // With a credential: the server's account stays, whatever the client claims.
+            using var rudy = await Connect(OtherGuid, "RUDY", 1, Issue("Rudy", TestRoles.RciRole()));
+            await rudy.Send(Update(0, OtherGuid, "RUDY renamed", 1).Replace("\"Coalition\":1}", "\"Coalition\":1" + claim + "}"));
+            await WaitFor(() => Client(OtherGuid)?.Name == "RUDY renamed");
+            Assert.Equal("RUDY", Assert.Single(Client(OtherGuid).Account.Roles).Get("codename"));
+
+            Assert.DoesNotContain(watcher.Raw, line => line.Contains("FAKE\"", StringComparison.Ordinal) &&
+                                                       line.Contains("codename", StringComparison.Ordinal));
+            pilot.Dispose();
+        }
+
+        [Fact]
+        public async Task EditingRolesSendsTheChangedAccount()
+        {
+            var token = Issue("Rudy", TestRoles.RciRole(), TestRoles.ObserverRole());
+            var id = Access.List().Single().Id;
+            using var watcher = await Connect(WatcherGuid, "Watcher", 1);
+            using var pilot = await Connect(PilotGuid, "RUDY", 1, token);
+            await watcher.ReadAvailable();
+
+            // A hidden role changing sends nothing.
+            Assert.Equal(ClientCredentialOutcome.Done,
+                Access.SetRoles(id, new[] { TestRoles.RciRole() }, "admin").Outcome);
+            Assert.DoesNotContain(await watcher.ReadAvailable(), m => Mentions(m, PilotGuid));
+
+            Assert.Equal(ClientCredentialOutcome.Done,
+                Access.SetRoles(id, new[] { TestRoles.RciRole("BLAZE") }, "admin").Outcome);
+            var renamed = (await watcher.ReadAvailable()).Single(m => Mentions(m, PilotGuid));
+            Assert.Equal("BLAZE", renamed.GetProperty("Client").GetProperty("Account").GetProperty("Roles")[0]
+                .GetProperty("Fields").GetProperty("codename").GetString());
+
+            Assert.Equal(ClientCredentialOutcome.Done,
+                Access.SetRoles(id, new[] { TestRoles.ObserverRole() }, "admin").Outcome);
+            var gone = (await watcher.ReadAvailable()).Single(m => Mentions(m, PilotGuid));
+            Assert.False(gone.GetProperty("Client").TryGetProperty("Account", out _));
+            Assert.Null(Client(PilotGuid).Account);
         }
 
         [Fact]
@@ -769,8 +867,9 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
         private async Task IssueThroughTheApi(NLog.Targets.MemoryTarget logged, System.Threading.CancellationToken token)
         {
             var roles = await Get("/api/v1/client-roles");
-            Assert.Equal(new[] { "instructor", "observer" }, roles.EnumerateArray().Select(r => r.GetProperty("id").GetString()));
+            Assert.Equal(new[] { "instructor", "observer", "rci" }, roles.EnumerateArray().Select(r => r.GetProperty("id").GetString()));
             Assert.Equal("Coalition", roles[0].GetProperty("fields")[1].GetProperty("kind").GetString());
+            Assert.Equal(new[] { false, false, true }, roles.EnumerateArray().Select(r => r.GetProperty("visible").GetBoolean()));
 
             using var invalid = ServerEndToEndTests.Authorized(HttpMethod.Post, "/api/v1/client-credentials", _writeKey);
             invalid.Content = JsonContent.Create(new

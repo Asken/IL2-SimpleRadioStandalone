@@ -150,6 +150,29 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
 
         public ClientCredentialInfo GetCredential(string clientGuid) => FindSession(clientGuid)?.Credential;
 
+        /// <summary>
+        /// What every SRS client may see of these roles: the visible ones (<see cref="ClientRoleDefinition.Visible"/>)
+        /// with their field values, as a client's <see cref="ClientAccount"/>; null when none is visible. Never the
+        /// credential's token or owner.
+        /// </summary>
+        public ClientAccount VisibleAccount(IReadOnlyList<ClientRole> roles)
+        {
+            var visible = (roles ?? Array.Empty<ClientRole>())
+                .Where(role => role != null && FindDefinition(role.Id)?.Visible == true)
+                .Select(role => new ClientAccountRole
+                {
+                    Id = role.Id,
+                    Fields = role.Fields
+                        .Where(field => !string.IsNullOrEmpty(field.Value))
+                        .ToDictionary(field => field.Key, field => field.Value, StringComparer.Ordinal)
+                })
+                .ToList();
+            return visible.Count == 0 ? null : new ClientAccount { Roles = visible };
+        }
+
+        /// <summary>True when a loaded plugin defines this role and shows it to every client.</summary>
+        public bool IsVisibleRole(string roleId) => FindDefinition(roleId)?.Visible == true;
+
         /// <summary>The reason given in events when an admin's role edit makes the rules run again.</summary>
         public const string RolesEditedRecheck = "roles edited";
 

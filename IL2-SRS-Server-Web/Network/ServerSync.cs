@@ -9,6 +9,7 @@ using Ciribob.IL2.SimpleRadio.Standalone.Common;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Network;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Setting;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Access;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Plugins;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Settings;
 using NetCoreServer;
 using NLog;
@@ -54,6 +55,58 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             }
 
             _events.SettingsChanged += OnSettingsChanged;
+            _access.RolesChanged += OnRolesChanged;
+        }
+
+        /// <summary>
+        /// A connected client's roles changed (an admin edited its credential, or it was revoked or expired): its
+        /// account changes with them, and every client is told.
+        /// </summary>
+        private void OnRolesChanged(ClientRolesChange change)
+        {
+            try
+            {
+                if (change == null || change.ClientGuid == null ||
+                    !_clients.TryGetValue(change.ClientGuid, out var client) || client == null)
+                {
+                    // A client that is connecting gets its account when it registers.
+                    return;
+                }
+
+                var account = _access.VisibleAccount(change.Roles);
+                if (ClientAccount.AreEqual(client.Account, account))
+                {
+                    return;
+                }
+
+                client.Account = account;
+                Multicast(AccountUpdate(client).Encode());
+                _events.PublishClientsChanged();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn(ex, "Exception sending a client's changed account");
+            }
+        }
+
+        /// <summary>The UPDATE that tells every client about a client's account (and its other metadata).</summary>
+        internal static NetworkMessage AccountUpdate(SRClient client)
+        {
+            return new NetworkMessage
+            {
+                MsgType = NetworkMessage.MessageType.UPDATE,
+                Client = new SRClient
+                {
+                    ClientGuid = client.ClientGuid,
+                    Coalition = client.Coalition,
+                    Name = client.Name,
+                    Seat = client.Seat,
+                    AssignedCallsign = client.AssignedCallsign,
+                    AssignedVehicle = client.AssignedVehicle,
+                    AssignedAirfield = client.AssignedAirfield,
+                    Account = client.Account
+                }
+            };
         }
 
         private void OnSettingsChanged()
@@ -139,6 +192,9 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                     Logger.Warn($"Ignoring {message.MsgType} message without client data from {state.SRSGuid}");
                     return;
                 }
+
+                // Only this server sets accounts: whatever a client sends in one is dropped before it is read.
+                ClientAccount.RemoveClaims(message);
 
                 // A connection speaks only for the guid it registered; anything about another client is dropped.
                 if (state.SRSGuid != null &&
@@ -301,6 +357,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 }
 
                 srClient.ClientSession = state;
+                srClient.Account = _access.VisibleAccount(admission.Roles);
                 srClient.AssignedCallsign = _callsignProvider.GetAssignedCallsign(srClient.Name, srClient.Coalition);
                 srClient.AssignedVehicle = _callsignProvider.GetAssignedVehicle(srClient.Name, srClient.Coalition);
                 srClient.AssignedAirfield = _callsignProvider.GetAssignedAirfield(srClient.Name, srClient.Coalition);
@@ -361,6 +418,9 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             SyncedServerSettingsFilter.RemoveServerOnlySettings(settings);
             settings[ServerSettingsKeys.PILOT_ROSTER_DATA_AVAILABLE.ToString()] =
                 _callsignProvider.IsAvailable.ToString();
+            // Clients show their RCI status bar when this server vouches for RCI controllers.
+            settings[ServerSettingsKeys.RCI_AVAILABLE.ToString()] =
+                _access.IsVisibleRole(ClientAccount.RciRoleId).ToString();
             settings[ServerSettingsKeys.RADIO_COLLISION_EFFECTS.ToString()] = _serverSettings
                 .GetGeneralSetting(ServerSettingsKeys.RADIO_COLLISION_EFFECTS)
                 .StringValue;
@@ -415,7 +475,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                             Seat = client.Seat,
                             AssignedCallsign = client.AssignedCallsign,
                             AssignedVehicle = client.AssignedVehicle,
-                            AssignedAirfield = client.AssignedAirfield
+                            AssignedAirfield = client.AssignedAirfield,
+                            Account = client.Account
                         }
                     };
 
@@ -527,7 +588,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                                     Seat = client.Seat,
                                     AssignedCallsign = client.AssignedCallsign,
                                     AssignedVehicle = client.AssignedVehicle,
-                                    AssignedAirfield = client.AssignedAirfield
+                                    AssignedAirfield = client.AssignedAirfield,
+                                Account = client.Account
                                 }
                             };
                             Multicast(replyMessage.Encode());
@@ -578,7 +640,9 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                     Name = message.Client.Name,
                     AssignedCallsign = _callsignProvider.GetAssignedCallsign(message.Client.Name, message.Client.Coalition),
                     AssignedVehicle = _callsignProvider.GetAssignedVehicle(message.Client.Name, message.Client.Coalition),
-                    AssignedAirfield = _callsignProvider.GetAssignedAirfield(message.Client.Name, message.Client.Coalition)
+                    AssignedAirfield = _callsignProvider.GetAssignedAirfield(message.Client.Name, message.Client.Coalition),
+                    // The account this server set when the client registered, never one from the message.
+                    Account = _clients.TryGetValue(message.Client.ClientGuid, out var registered) ? registered?.Account : null
                 }
             };
 
@@ -658,7 +722,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                                 Seat = client.Seat,
                                 AssignedCallsign = client.AssignedCallsign,
                                 AssignedVehicle = client.AssignedVehicle,
-                                AssignedAirfield = client.AssignedAirfield
+                                AssignedAirfield = client.AssignedAirfield,
+                                Account = client.Account
                             }
                         };
 
@@ -690,6 +755,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 _callsignRefreshTimer?.Dispose();
                 _callsignRefreshTimer = null;
                 _events.SettingsChanged -= OnSettingsChanged;
+                _access.RolesChanged -= OnRolesChanged;
             }
             catch
             {

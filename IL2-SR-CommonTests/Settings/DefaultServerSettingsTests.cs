@@ -132,11 +132,27 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Common.Tests.Settings
         }
 
         [TestMethod]
+        public void RciAvailableDoesNotCarryOverToAServerThatDoesNotSendIt()
+        {
+            var settings = new SyncedServerSettings();
+            settings.Decode(new Dictionary<string, string>
+            {
+                {ServerSettingsKeys.RCI_AVAILABLE.ToString(), "True"}
+            });
+
+            Assert.IsTrue(settings.GetOptionalSettingAsBool(ServerSettingsKeys.RCI_AVAILABLE));
+
+            settings.Decode(new Dictionary<string, string>());
+
+            Assert.IsFalse(settings.GetOptionalSettingAsBool(ServerSettingsKeys.RCI_AVAILABLE));
+        }
+
+        [TestMethod]
         public void EveryPersistentServerSettingHasADefault()
         {
             foreach (ServerSettingsKeys key in Enum.GetValues(typeof(ServerSettingsKeys)))
             {
-                if (key == ServerSettingsKeys.PILOT_ROSTER_DATA_AVAILABLE)
+                if (key == ServerSettingsKeys.PILOT_ROSTER_DATA_AVAILABLE || key == ServerSettingsKeys.RCI_AVAILABLE)
                 {
                     continue;
                 }

@@ -144,6 +144,9 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             {
                 Logger.Trace($"Received:  Msg - {message.MsgType} from {state.SRSGuid}");
 
+                // This server vouches for nobody: an account a client sends is never kept or passed on.
+                ClientAccount.RemoveClaims(message);
+
                 if (!HandleConnectedClient(state, message))
                 {
                     Logger.Info($"Invalid Client - disconnecting {state.SRSGuid}");
