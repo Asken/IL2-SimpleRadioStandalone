@@ -1,0 +1,124 @@
+name: Release client
+
+# Pushing a tag client-v<ReleaseTag>-asken.<n> (ReleaseTag from ReleaseMetadata.cs) on a master commit
+# tests and builds the client, the server, the AutoUpdater and the installer, and creates a draft release
+# with the same assets as upstream's: IL2-SimpleRadioStandalone-<version>.zip and IL2-SRS-AutoUpdater.exe.
+# The build's defaults point updates at this fork (ReleaseSource: SrsUpdateRepository, SrsBuildSuffix).
+# A beta of upstream (a '-' in ReleaseTag) is released as a pre-release. Publish the draft after reading it.
+
+on:
+  push:
+    tags: ["client-v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TAG: ${{ github.ref_name }}
+      REPOSITORY: Asken/IL2-SimpleRadioStandalone
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag
+        run: |
+          $parts = python .github/scripts/client_release.py check $env:TAG
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          git merge-base --is-ancestor HEAD origin/master
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error::$env:TAG is not on master"; exit 1 }
+          # gh exits 1 when there is no release, which is what we want: don't let that end the step.
+          gh release view $env:TAG --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) { Write-Output "::error::A release for $env:TAG already exists"; exit 1 }
+          "VERSION=$($parts[0])" >> $env:GITHUB_ENV
+          "SUFFIX=$($parts[1])" >> $env:GITHUB_ENV
+          "BETA=$($parts[2])" >> $env:GITHUB_ENV
+          "ZIP=IL2-SimpleRadioStandalone-$($parts[0]).zip" >> $env:GITHUB_ENV
+          exit 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Test the release scripts
+        working-directory: .github/scripts
+        run: |
+          python -m unittest test_client_release
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Set up NuGet
+        uses: nuget/setup-nuget@v2
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Restore packages
+        run: |
+          foreach ($project in 'IL2-SR-CommonTests/IL2-SR-CommonTests.csproj', 'IL2-SR-Client/IL2-SR-Client.csproj', 'IL2-SR-Common/IL2-SR-Common.csproj',
+                               'IL2-SimpleRadio Server/IL2-SimpleRadio Server.csproj', 'AutoUpdater/AutoUpdater.csproj', 'Installer/Installer.csproj',
+                               'IL2-SRS-External-Audio/IL2-SRS-External-Audio.csproj', 'NAudio/NAudio.csproj', 'OpusWrapper/OpusWrapper.csproj') {
+            nuget restore $project -PackagesDirectory packages -NonInteractive
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+
+      - name: Build
+        run: |
+          $props = @('/p:Configuration=Release', "/p:SolutionDir=$PWD\", "/p:SrsUpdateRepository=$env:REPOSITORY", "/p:SrsBuildSuffix=$env:SUFFIX", '/v:m', '/nologo')
+          # The installer's post-build step copies the external audio tool, so it is built first.
+          msbuild IL2-SRS-External-Audio/IL2-SRS-External-Audio.csproj @props /p:Platform=AnyCPU
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # The tests reference the client, the server, the installer and Common; the AutoUpdater comes with them.
+          msbuild IL2-SR-CommonTests/IL2-SR-CommonTests.csproj @props /p:Platform=x64
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Test
+        run: |
+          $vstest = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find "**\vstest.console.exe" | Select-Object -First 1
+          & $vstest IL2-SR-CommonTests/bin/x64/Release/DCS-SR-CommonTests.dll /Platform:x64
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Check the build's update source
+        run: |
+          foreach ($file in 'IL2-SR-Common/bin/x64/Release/DCS-SR-Common.dll', 'AutoUpdater/bin/Release/IL2-SRS-AutoUpdater.exe') {
+            $metadata = @{}
+            [System.Reflection.Assembly]::LoadFile((Resolve-Path $file).Path).GetCustomAttributesData() |
+              Where-Object { $_.AttributeType.Name -eq 'AssemblyMetadataAttribute' } |
+              ForEach-Object { $metadata[$_.ConstructorArguments[0].Value] = $_.ConstructorArguments[1].Value }
+            if ($metadata['SrsUpdateRepository'] -ne $env:REPOSITORY -or $metadata['SrsBuildSuffix'] -ne $env:SUFFIX) {
+              Write-Output "::error::$file updates from '$($metadata['SrsUpdateRepository'])' with suffix '$($metadata['SrsBuildSuffix'])'"
+              exit 1
+            }
+          }
+
+      - name: Pack the release
+        run: |
+          foreach ($file in 'IL2-SR-ClientRadio.exe', 'IL2-SR-Server.exe', 'IL2-SRS-AutoUpdater.exe', 'IL2-SRS-External-Audio.exe',
+                            'Installer.exe', 'opus.dll', 'speexdsp.dll', 'AudioEffects', 'Localization') {
+            if (-not (Test-Path "install-build/$file")) { Write-Output "::error::The build has no $file"; exit 1 }
+          }
+          Compress-Archive -Path install-build/* -DestinationPath $env:ZIP
+          Copy-Item install-build/IL2-SRS-AutoUpdater.exe IL2-SRS-AutoUpdater.exe
+
+      - name: Write the release notes
+        run: |
+          python .github/scripts/client_release.py notes $env:TAG $env:ZIP IL2-SRS-AutoUpdater.exe release-notes.md
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-Content release-notes.md
+
+      - name: Create the draft release
+        run: |
+          $extra = @()
+          if ($env:BETA -eq 'true') { $extra += '--prerelease' }
+          gh release create $env:TAG $env:ZIP IL2-SRS-AutoUpdater.exe --draft --verify-tag @extra --title "IL2-SRS client $env:VERSION (Asken build)" --notes-file release-notes.md
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+        env:
+          GH_TOKEN: ${{ github.token }}
