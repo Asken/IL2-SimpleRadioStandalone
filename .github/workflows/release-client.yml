@@ -72,7 +72,8 @@ jobs:
 
       - name: Build
         run: |
-          $props = @('/p:Configuration=Release', "/p:SolutionDir=$PWD\", "/p:SrsUpdateRepository=$env:REPOSITORY", "/p:SrsBuildSuffix=$env:SUFFIX", '/v:m', '/nologo')
+          # SourceLink.Create.GitHub (IL2-SR-Common) switches itself on when CI is set and needs a dotnet tool the runner hasn't got.
+          $props = @('/p:Configuration=Release', "/p:SolutionDir=$PWD\", "/p:SrsUpdateRepository=$env:REPOSITORY", "/p:SrsBuildSuffix=$env:SUFFIX", '/p:SourceLinkCreate=false', '/v:m', '/nologo')
           # The installer's post-build step copies the external audio tool, so it is built first.
           msbuild IL2-SRS-External-Audio/IL2-SRS-External-Audio.csproj @props /p:Platform=AnyCPU
           if ($LASTEXITCODE -ne 0) { exit 1 }
