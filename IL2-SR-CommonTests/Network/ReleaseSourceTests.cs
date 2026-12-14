@@ -16,11 +16,23 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Common.Tests.Network
         [TestMethod]
         public void BuildWithoutPropertiesKeepsUpstream()
         {
-            Assert.AreEqual(ReleaseSource.UpstreamRepository, ReleaseSource.Build.Repository);
-            Assert.AreEqual("riaanjutte/IL2-SimpleRadioStandalone", ReleaseSource.Build.Repository);
-            Assert.AreEqual(string.Empty, ReleaseSource.Build.BuildSuffix);
-            Assert.AreEqual(ReleaseMetadata.ReleaseTag, ReleaseSource.Build.ReleaseTag);
-            Assert.AreEqual(ReleaseMetadata.GithubUserAgent, ReleaseSource.Build.UserAgent);
+            var source = ReleaseSource.FromValues(null, null);
+
+            Assert.AreEqual(ReleaseSource.UpstreamRepository, source.Repository);
+            Assert.AreEqual("riaanjutte/IL2-SimpleRadioStandalone", source.Repository);
+            Assert.AreEqual(string.Empty, source.BuildSuffix);
+            Assert.AreEqual(ReleaseMetadata.ReleaseTag, source.ReleaseTag);
+            Assert.AreEqual(ReleaseMetadata.GithubUserAgent, source.UserAgent);
+        }
+
+        [TestMethod]
+        public void TheBuildReadsWhatItWasBuiltWith()
+        {
+            // Upstream's when built without properties; a fork's release (/p:SrsUpdateRepository) has its own.
+            var built = ReleaseSource.FromAssembly(typeof(ReleaseSource).Assembly);
+
+            Assert.AreEqual(built.Repository, ReleaseSource.Build.Repository);
+            Assert.AreEqual(built.BuildSuffix, ReleaseSource.Build.BuildSuffix);
         }
 
         [TestMethod]
