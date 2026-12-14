@@ -82,7 +82,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Test
+        # A short temp folder: the installer's migration tests build backup paths from temp paths, and the
+        # runner's own temp folder takes them past .NET Framework's 260-character limit.
+        env:
+          TEMP: C:\t
+          TMP: C:\t
         run: |
+          New-Item -ItemType Directory -Force C:\t | Out-Null
           $vstest = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find "**\vstest.console.exe" | Select-Object -First 1
           & $vstest IL2-SR-CommonTests/bin/x64/Release/DCS-SR-CommonTests.dll /Platform:x64
           if ($LASTEXITCODE -ne 0) { exit 1 }
