@@ -80,6 +80,12 @@ jobs:
           # The tests reference the client, the server, the installer and Common; the AutoUpdater comes with them.
           msbuild IL2-SR-CommonTests/IL2-SR-CommonTests.csproj @props /p:Platform=x64
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          # The installer's post-build step copies everything into install-build, and a copy that misses doesn't fail
+          # the build. Above, the installer may come before the server, so it is built again last, with all in place.
+          msbuild "IL2-SimpleRadio Server/IL2-SimpleRadio Server.csproj" @props /p:Platform=x64
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          msbuild Installer/Installer.csproj @props /p:Platform=x64
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Test
         # A short temp folder: the installer's migration tests build backup paths from temp paths, and the
