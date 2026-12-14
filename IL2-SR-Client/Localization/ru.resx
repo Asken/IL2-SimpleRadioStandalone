@@ -1053,6 +1053,9 @@
   <data name="Unmute player" xml:space="preserve">
     <value>Включить звук игрока</value>
   </data>
+  <data name="Verified RCI controller" xml:space="preserve">
+    <value>Подтверждённый RCI-контроллер</value>
+  </data>
   <data name="Update source" xml:space="preserve">
     <value>Источник обновлений</value>
   </data>

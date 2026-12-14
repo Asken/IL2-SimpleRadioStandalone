@@ -148,6 +148,13 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Plugins
 
         public IReadOnlyList<ClientRoleField> Fields { get; }
 
+        /// <summary>
+        /// True when every SRS client on the server may see that a client has this role, with its field values: the
+        /// server puts it in the client's <c>Account</c>, which it sends to all clients. False (the default) keeps
+        /// the role on the server, as before; only the server, its admins and plugins see it.
+        /// </summary>
+        public bool Visible { get; init; }
+
         public static bool IsValidId(string id) => id != null && ValidId.IsMatch(id);
 
         /// <summary>The field with this key, or null.</summary>

@@ -57,7 +57,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.UI.ClientWindow.ClientList
                 var client = new ClientListModel()
                 {
                     Name = srClient.Name,
-                    Coalition = srClient.Coalition
+                    Coalition = srClient.Coalition,
+                    IsVerifiedController = ConnectedClientsSingleton.IsVerifiedController(srClient)
                 };
 
                 if (srClient.GameState.radios.Length >= 3)

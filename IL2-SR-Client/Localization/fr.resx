@@ -1053,6 +1053,9 @@ Joignez ce fichier ZIP au ticket GitHub ouvert dans votre navigateur.</value>
   <data name="Unmute player" xml:space="preserve">
     <value>Rétablir le son du joueur</value>
   </data>
+  <data name="Verified RCI controller" xml:space="preserve">
+    <value>Contrôleur RCI vérifié</value>
+  </data>
   <data name="Update source" xml:space="preserve">
     <value>Source des mises à jour</value>
   </data>

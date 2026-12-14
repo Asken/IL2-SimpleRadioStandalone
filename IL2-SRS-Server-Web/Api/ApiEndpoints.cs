@@ -43,8 +43,9 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Api
     public sealed record ClientRoleFieldResponse(string Key, string Label, string Help, string Kind, bool Required,
         int MaxLength);
 
+    /// <param name="Visible">Every SRS client sees this role, with its field values, in the client's account.</param>
     public sealed record ClientRoleDefinitionResponse(string Id, string Name, string Description,
-        IReadOnlyList<ClientRoleFieldResponse> Fields);
+        IReadOnlyList<ClientRoleFieldResponse> Fields, bool Visible);
 
     public sealed record SettingResponse(string Key, string Group, string Label, string Description, string Kind,
         string Value, string Source, bool Locked, bool RequiresRestart);
@@ -310,7 +311,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Api
         {
             return new ClientRoleDefinitionResponse(role.Id, role.Name, role.Description,
                 role.Fields.Select(f => new ClientRoleFieldResponse(f.Key, f.Label, f.Help, f.Kind.ToString(),
-                    f.Required, f.MaxLength)).ToList());
+                    f.Required, f.MaxLength)).ToList(), role.Visible);
         }
 
         private static IResult CoalitionNotFound(string coalition)

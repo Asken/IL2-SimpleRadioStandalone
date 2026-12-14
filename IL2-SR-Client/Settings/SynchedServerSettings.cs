@@ -92,6 +92,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Settings
         {
             // Optional capabilities must not carry over when reconnecting to an older server.
             _settings.TryRemove(ServerSettingsKeys.PILOT_ROSTER_DATA_AVAILABLE.ToString(), out _);
+            _settings.TryRemove(ServerSettingsKeys.RCI_AVAILABLE.ToString(), out _);
             _settings.TryRemove(ServerSettingsKeys.RADIO_COLLISION_EFFECTS.ToString(), out _);
             _settings.TryRemove(ServerSettingsKeys.SHOW_SQUAD_CHANNEL_LABELS.ToString(), out _);
             _settings.TryRemove(ServerSettingsKeys.PRIORITY_TRANSMITTER_NAMES.ToString(), out _);

@@ -259,6 +259,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Network
 
                                                 srClient.AssignedVehicle = updatedSrClient.AssignedVehicle;
                                                 srClient.AssignedAirfield = updatedSrClient.AssignedAirfield;
+                                                // Only a server sets the account; an older server never sends one.
+                                                srClient.Account = updatedSrClient.Account;
                                                 if (updatedSrClient.GameState != null)
                                                 {
                                                     srClient.GameState = updatedSrClient.GameState;

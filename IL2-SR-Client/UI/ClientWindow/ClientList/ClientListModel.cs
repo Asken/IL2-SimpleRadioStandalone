@@ -28,6 +28,15 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.UI.ClientWindow.ClientList
 
         public string ClientGuid { get; set; }
 
+        /// <summary>The server vouches that this client is an RCI controller (its account has the rci role).</summary>
+        public bool IsVerifiedController { get; set; }
+
+        public string VerifiedMark => IsVerifiedController ? "\u2713" : string.Empty;
+
+        public string VerifiedToolTip => IsVerifiedController
+            ? Localization.LocalizationManager.Get("Verified RCI controller")
+            : null;
+
         public string Channel
         {
             get => channel;

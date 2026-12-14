@@ -114,6 +114,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Settings
                 "Not supported; forward the port on the host or router.", SettingKind.Toggle, hidden: true),
             new SettingDefinition(ServerSettingsKeys.PILOT_ROSTER_DATA_AVAILABLE, ServerGroup, "Pilot Roster data available",
                 "Computed by the server.", SettingKind.Toggle, hidden: true),
+            new SettingDefinition(ServerSettingsKeys.RCI_AVAILABLE, ServerGroup, "RCI controllers checked",
+                "Computed by the server: on when a plugin shows the rci role to clients.", SettingKind.Toggle, hidden: true),
             new SettingDefinition(ServerSettingsKeys.DSERVER_RCON_ADDRESS, ServerGroup, "dserver RCon address",
                 "Not used yet.", SettingKind.Text, hidden: true),
             new SettingDefinition(ServerSettingsKeys.DSERVER_RCON_USERNAME, ServerGroup, "dserver RCon user",

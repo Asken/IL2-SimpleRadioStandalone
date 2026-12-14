@@ -2086,8 +2086,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.UI
 
         private bool ShouldShowRciStatus()
         {
-            return ClientState.IsConnected
-                   && string.Equals(GetAddressFromTextBox(), CombatBoxRciServerHost, StringComparison.OrdinalIgnoreCase);
+            return RciDisplayState.ShouldShow(ClientState.IsConnected, GetAddressFromTextBox(), CombatBoxRciServerHost,
+                _serverSettings.GetOptionalSettingAsBool(ServerSettingsKeys.RCI_AVAILABLE));
         }
 
         private void SpeakerBoost_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)

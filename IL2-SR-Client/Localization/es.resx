@@ -1053,6 +1053,9 @@ Adjunte este ZIP al issue de GitHub que se abrio en el navegador.</value>
   <data name="Unmute player" xml:space="preserve">
     <value>Quitar silencio al jugador</value>
   </data>
+  <data name="Verified RCI controller" xml:space="preserve">
+    <value>Controlador RCI verificado</value>
+  </data>
   <data name="Update source" xml:space="preserve">
     <value>Origen de las actualizaciones</value>
   </data>

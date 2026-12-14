@@ -5,6 +5,7 @@ using Ciribob.IL2.SimpleRadio.Standalone.Client.Singletons;
 using Ciribob.IL2.SimpleRadio.Standalone.Common;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Network;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Setting;
+using Ciribob.IL2.SimpleRadio.Standalone.Common.Tests.Network;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Ciribob.IL2.SimpleRadio.Standalone.Common.Tests.Singletons
@@ -227,6 +228,84 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Common.Tests.Singletons
             Assert.AreEqual(0, ConnectedClientsSingleton.Instance.ClientsOnFreq(
                 ChannelFrequency(3),
                 RadioInformation.Modulation.AM));
+        }
+
+        [TestMethod]
+        public void AClientTheServerVouchesForIsAControllerWhateverItsName()
+        {
+            AddClient("verified", "Rudy Smith", FriendlyCoalition, ClientAccountTests.Rci("RUDY", "2"));
+
+            Assert.AreEqual(RciStatus.FriendlyOnly, ConnectedClientsSingleton.Instance.GetRciStatus(FriendlyCoalition));
+            Assert.AreEqual("RUDY", ConnectedClientsSingleton.Instance.GetFriendlyRciCallsign(FriendlyCoalition));
+            Assert.IsTrue(ConnectedClientsSingleton.IsVerifiedController(ConnectedClientsSingleton.Instance["verified"]));
+        }
+
+        [TestMethod]
+        public void AVerifiedControllerWithAnRciNameTakesItsCodename()
+        {
+            AddClient("verified", "BLAZE___RCI", FriendlyCoalition, ClientAccountTests.Rci("RUDY", "2"));
+            AddClient("by-name", "MAGIC___RCI", EnemyCoalition);
+
+            Assert.AreEqual(RciStatus.Both, ConnectedClientsSingleton.Instance.GetRciStatus(FriendlyCoalition));
+            Assert.AreEqual("RUDY", ConnectedClientsSingleton.Instance.GetFriendlyRciCallsign(FriendlyCoalition));
+        }
+
+        [TestMethod]
+        public void ARoleWithoutACodenameFallsBackToTheName()
+        {
+            AddClient("verified", "BLAZE___RCI", FriendlyCoalition, ClientAccountTests.Rci(null, "2"));
+            AddClient("verified-plain", "Somebody", FriendlyCoalition, ClientAccountTests.Rci(null, null));
+
+            Assert.AreEqual("BLAZE", ConnectedClientsSingleton.Instance.GetFriendlyRciCallsign(FriendlyCoalition));
+            Assert.IsTrue(ConnectedClientsSingleton.IsVerifiedController(ConnectedClientsSingleton.Instance["verified-plain"]));
+        }
+
+        [TestMethod]
+        public void ARoleForTheOtherCoalitionDoesNotVouch()
+        {
+            // The role says Allies but the client is on the Axis side: not vouched for, and its plain name isn't RCI.
+            AddClient("switched", "Rudy Smith", FriendlyCoalition, ClientAccountTests.Rci("RUDY", "1"));
+
+            Assert.IsFalse(ConnectedClientsSingleton.IsVerifiedController(ConnectedClientsSingleton.Instance["switched"]));
+            Assert.AreEqual(RciStatus.None, ConnectedClientsSingleton.Instance.GetRciStatus(FriendlyCoalition));
+
+            // With an RCI name it is still a controller by the name rule, as before.
+            AddClient("switched", "RUDY___RCI", FriendlyCoalition, ClientAccountTests.Rci("BLAZE", "1"));
+            Assert.AreEqual(RciStatus.FriendlyOnly, ConnectedClientsSingleton.Instance.GetRciStatus(FriendlyCoalition));
+            Assert.AreEqual("RUDY", ConnectedClientsSingleton.Instance.GetFriendlyRciCallsign(FriendlyCoalition));
+        }
+
+        [TestMethod]
+        public void AVerifiedControllerDoesNotCountItself()
+        {
+            AddClient(ClientStateSingleton.Instance.ShortGUID, "Rudy Smith", FriendlyCoalition, ClientAccountTests.Rci("RUDY", "2"));
+
+            Assert.AreEqual(RciStatus.None, ConnectedClientsSingleton.Instance.GetRciStatus(FriendlyCoalition));
+        }
+
+        [TestMethod]
+        public void OtherRolesDoNotMakeAController()
+        {
+            var account = new ClientAccount
+            {
+                Roles = new List<ClientAccountRole> { new ClientAccountRole { Id = "instructor" } }
+            };
+            AddClient("instructor", "Instructor", FriendlyCoalition, account);
+
+            Assert.IsFalse(ConnectedClientsSingleton.IsVerifiedController(ConnectedClientsSingleton.Instance["instructor"]));
+            Assert.AreEqual(RciStatus.None, ConnectedClientsSingleton.Instance.GetRciStatus(FriendlyCoalition));
+        }
+
+        private static void AddClient(string guid, string name, int coalition, ClientAccount account)
+        {
+            ConnectedClientsSingleton.Instance[guid] = new SRClient
+            {
+                ClientGuid = guid,
+                Name = name,
+                Coalition = coalition,
+                LastUpdate = DateTime.Now.Ticks,
+                Account = account
+            };
         }
 
         private static void AddClient(string guid, string name, int coalition)

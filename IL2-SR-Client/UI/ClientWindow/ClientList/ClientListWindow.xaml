@@ -69,21 +69,29 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <TextBlock Text="{Binding Name}"
                                    Grid.Column="0"
                                    Margin="0,0,8,0"
                                    TextTrimming="CharacterEllipsis"
                                    VerticalAlignment="Center" />
-                        <TextBlock Text="{Binding Channel}"
+                        <!-- verified RCI controller: the server vouches for it -->
+                        <TextBlock Text="{Binding VerifiedMark}"
+                                   ToolTip="{Binding VerifiedToolTip}"
                                    Grid.Column="1"
+                                   Margin="0,0,8,0"
+                                   Foreground="{DynamicResource MilTextPrimaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <TextBlock Text="{Binding Channel}"
+                                   Grid.Column="2"
                                    Margin="0,0,10,0"
                                    VerticalAlignment="Center" />
 
                         <!-- coalition jewel lamp -->
                         <Grid Width="14"
                               Height="14"
-                              Grid.Column="2"
+                              Grid.Column="3"
                               Margin="0,0,2,0"
                               VerticalAlignment="Center">
                             <Ellipse Fill="{DynamicResource MilLampBezelBrush}" />
