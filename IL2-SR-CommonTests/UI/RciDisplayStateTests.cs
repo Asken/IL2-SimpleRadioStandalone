@@ -8,6 +8,17 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Common.Tests.UI
     public class RciDisplayStateTests
     {
         [TestMethod]
+        public void TheBarShowsOnTheOriginalServerOrWhenTheServerChecksControllers()
+        {
+            const string original = "srs.example.net";
+
+            Assert.IsTrue(RciDisplayState.ShouldShow(true, "SRS.example.net", original, false));
+            Assert.IsTrue(RciDisplayState.ShouldShow(true, "10.0.0.5", original, true));
+            Assert.IsFalse(RciDisplayState.ShouldShow(true, "10.0.0.5", original, false));
+            Assert.IsFalse(RciDisplayState.ShouldShow(false, original, original, true));
+        }
+
+        [TestMethod]
         public void FriendlyRciFormatsStatusAndRcoCallsign()
         {
             var displayState = RciDisplayState.Create(RciStatus.FriendlyOnly, "DEFCON");

@@ -98,7 +98,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Singletons
             {
                 var srClient = client.Value;
                 // An RCI controller does not count itself (it would otherwise always see a friendly RCI).
-                if (srClient == null || srClient.ClientGuid == _guid || !TryGetRciCallsign(srClient.Name, out var callsign))
+                if (srClient == null || srClient.ClientGuid == _guid || !TryGetControllerCallsign(srClient, out var callsign))
                 {
                     continue;
                 }
@@ -144,11 +144,11 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Singletons
                 .Where(client => client != null &&
                                  client.ClientGuid != _guid &&
                                  client.Coalition == ownCoalition &&
-                                 TryGetRciCallsign(client.Name, out var callsign) &&
+                                 TryGetControllerCallsign(client, out var callsign) &&
                                  !string.IsNullOrWhiteSpace(callsign))
                 .Select(client =>
                 {
-                    TryGetRciCallsign(client.Name, out var callsign);
+                    TryGetControllerCallsign(client, out var callsign);
                     return callsign;
                 })
                 .Where(name => !string.IsNullOrWhiteSpace(name))
@@ -162,8 +162,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Singletons
         {
             var candidates = _clients.Values
                 .Where(client => client != null &&
-                                 TryGetRciCallsign(client.Name, out var callsign))
-                .Select(client => $"{client.Name} c{client.Coalition} age {GetAgeSeconds(client.LastUpdate):0}s")
+                                 TryGetControllerCallsign(client, out var callsign))
+                .Select(client => $"{client.Name} c{client.Coalition}{(IsVerifiedController(client) ? " verified" : string.Empty)} age {GetAgeSeconds(client.LastUpdate):0}s")
                 .ToList();
             var allClients = _clients.Values
                 .Where(client => client != null && client.ClientGuid != _guid)
@@ -184,6 +184,62 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Singletons
         internal static bool IsRciName(string name)
         {
             return TryGetRciCallsign(name, out _);
+        }
+
+        /// <summary>
+        /// True for an RCI controller: a client the server vouches for (<see cref="IsVerifiedController"/>), or one
+        /// with an RCI name.
+        /// </summary>
+        internal static bool IsRciController(SRClient client)
+        {
+            return TryGetControllerCallsign(client, out _);
+        }
+
+        /// <summary>
+        /// True when the server says the client is an RCI controller: its account has the rci role, for the
+        /// coalition the client is on (a role without a coalition counts for any).
+        /// </summary>
+        public static bool IsVerifiedController(SRClient client)
+        {
+            var role = client?.Account?.FindRole(ClientAccount.RciRoleId);
+            if (role == null)
+            {
+                return false;
+            }
+
+            var roleCoalition = role.Get(ClientAccount.RciCoalitionField);
+            return string.IsNullOrWhiteSpace(roleCoalition) ||
+                   string.Equals(roleCoalition.Trim(), client.Coalition.ToString(), StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// A controller's callsign: the codename of its rci role when the server vouches for it, otherwise from its
+        /// RCI name. False for a client that is neither.
+        /// </summary>
+        internal static bool TryGetControllerCallsign(SRClient client, out string callsign)
+        {
+            callsign = string.Empty;
+            if (client == null)
+            {
+                return false;
+            }
+
+            if (IsVerifiedController(client))
+            {
+                var codename = client.Account.FindRole(ClientAccount.RciRoleId).Get(ClientAccount.RciCodenameField);
+                if (!string.IsNullOrWhiteSpace(codename))
+                {
+                    callsign = codename.Trim();
+                }
+                else
+                {
+                    TryGetRciCallsign(client.Name, out callsign);
+                }
+
+                return true;
+            }
+
+            return TryGetRciCallsign(client.Name, out callsign);
         }
 
         private static bool TryGetRciCallsign(string name, out string callsign)

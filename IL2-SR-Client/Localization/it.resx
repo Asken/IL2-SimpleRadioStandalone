@@ -1053,4 +1053,7 @@ Allega questo ZIP all'issue GitHub aperta nel browser.</value>
   <data name="Unmute player" xml:space="preserve">
     <value>Riattiva audio giocatore</value>
   </data>
+  <data name="Verified RCI controller" xml:space="preserve">
+    <value>Controllore RCI verificato</value>
+  </data>
 </root>

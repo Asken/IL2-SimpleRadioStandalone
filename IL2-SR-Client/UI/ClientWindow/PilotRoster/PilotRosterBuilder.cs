@@ -275,7 +275,9 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.UI.ClientWindow.PilotRoster
 
             var normalizedName = NormalizeName(client.Name);
             // RCI controllers are not pilots; the RCI status panel shows them instead.
-            return !ConnectedClientsSingleton.IsRciName(normalizedName) && !nonPilotNames.Contains(normalizedName);
+            return !ConnectedClientsSingleton.IsRciName(normalizedName) &&
+                   !ConnectedClientsSingleton.IsVerifiedController(client) &&
+                   !nonPilotNames.Contains(normalizedName);
         }
     }
 }

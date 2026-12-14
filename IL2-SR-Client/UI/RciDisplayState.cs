@@ -26,6 +26,22 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.UI
         public string RcoOnDutyText { get; }
         public bool HasRcoOnDuty => !string.IsNullOrWhiteSpace(RcoOnDutyText);
 
+        /// <summary>
+        /// The RCI bar shows while connected to the original RCI server, as it always has, or to a server that checks
+        /// RCI controllers (it sends RCI_AVAILABLE).
+        /// </summary>
+        public static bool ShouldShow(bool connected, string serverAddress, string originalRciServerHost,
+            bool serverChecksControllers)
+        {
+            if (!connected)
+            {
+                return false;
+            }
+
+            return serverChecksControllers ||
+                   string.Equals(serverAddress, originalRciServerHost, StringComparison.OrdinalIgnoreCase);
+        }
+
         public static RciDisplayState Create(RciStatus status, string friendlyRciCallsigns)
         {
             return new RciDisplayState(

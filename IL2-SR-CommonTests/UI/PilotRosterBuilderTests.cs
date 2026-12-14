@@ -49,6 +49,22 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Common.Tests.UI
         }
 
         [TestMethod]
+        public void VerifiedControllersAreNotPilots()
+        {
+            var controller = CreateClient("rudy", "Rudy Smith", "", FriendlyCoalition, 1, 2);
+            controller.Account = Ciribob.IL2.SimpleRadio.Standalone.Common.Tests.Network.ClientAccountTests.Rci("RUDY", FriendlyCoalition.ToString());
+
+            var roster = PilotRosterBuilder.Build(CreateState(FriendlyCoalition, 1, 2), new[]
+            {
+                controller,
+                CreateClient("pilot-1", "Haluter", "", FriendlyCoalition, 1, 2)
+            });
+
+            Assert.AreEqual(1, roster.Count);
+            Assert.AreEqual("pilot-1", roster[0].ClientGuid);
+        }
+
+        [TestMethod]
         public void MutedPlayersAreMarkedAndOthersAreNot()
         {
             var clients = ConnectedClientsSingleton.Instance;

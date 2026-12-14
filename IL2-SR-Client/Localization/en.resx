@@ -1053,4 +1053,7 @@ Attach this ZIP to the GitHub issue that opened in your browser.</value>
   <data name="Unmute player" xml:space="preserve">
     <value>Unmute player</value>
   </data>
+  <data name="Verified RCI controller" xml:space="preserve">
+    <value>Verified RCI controller</value>
+  </data>
 </root>
