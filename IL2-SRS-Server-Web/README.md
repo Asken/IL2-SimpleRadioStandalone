@@ -198,7 +198,7 @@ other keys.
 | `POST /api/v1/clients/{guid}/kick` | write | Disconnect a client |
 | `POST /api/v1/clients/{guid}/ban` | write | Ban and disconnect; body `{ "reason": "...", "durationMinutes": 60 }` |
 | `POST /api/v1/clients/{guid}/mute`, `/unmute` | write | Server-side mute |
-| `GET /api/v1/client-roles` | read | Client roles the loaded plugins define, with their fields |
+| `GET /api/v1/client-roles` | read | Client roles the loaded plugins define, with their fields and whether every SRS client sees them (`visible`) |
 | `GET /api/v1/client-credentials?role=`, `GET /api/v1/client-credentials/{id}` | read | Client credentials, never the token |
 | `POST /api/v1/client-credentials` | write | Issue a credential; body `{ "owner": "...", "durationMinutes": 43200, "note": null, "roles": [{ "id": "instructor", "fields": { "squadron": "Kenway" } }] }`. The token is in this response only |
 | `PUT /api/v1/client-credentials/{id}/roles`, `DELETE /api/v1/client-credentials/{id}` | write | Replace a credential's roles; revoke it and disconnect its client |
@@ -313,6 +313,12 @@ A plugin can define client roles with `services.AddClientRoles(...)` (an id, a n
 which admins then give to client credentials on **Client Access**. `services.AddClientAdmissionRule<T>()` adds an
 `IClientAdmissionRule` that allows, flags or refuses a client when it connects or changes its name or coalition, and
 `IClientRoles` tells which roles a connected client has. Rules run while the client waits: answer from memory.
+
+A role is kept on the server unless its definition sets `Visible = true` (SDK 1.2). A visible role goes, with its field
+values, into the client's `Account` in the SRS protocol, which every SRS client on the server sees; the credential's
+owner and token never do. The server sets `Account` itself and drops whatever a client sends in it, so a client can't
+claim a role. When the visible role `rci` is defined, the server tells clients `RCI_AVAILABLE`, and clients that know
+it show their RCI status bar and treat a client with the role as a checked RCI controller.
 
 A host can also compile plugins in: reference this project and call `Program.Run(args, builder =>
 builder.AddServerPlugin(new MyPlugin()))` from its own `Main`.
