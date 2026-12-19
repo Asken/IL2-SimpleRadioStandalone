@@ -4,6 +4,7 @@
 
 ### Added
 
+- Client: a local status API for overlays and other tools on the same PC. `GET http://127.0.0.1:4350/status` returns SRS's state as JSON: the connected players with their side and channels (and, for your own side, their callsign, aircraft and airfield from the Pilot Roster), your radios and what you are transmitting on, and who is heard on each radio. It is read-only and can't be reached from other computers, so a tool can read it without running as administrator. Change the port with `LocalStatusApiPort` in `global.cfg`, or set it to `0` to turn the API off. See [Local status API](https://srsforil2.com/contributing/local-status-api/).
 - Web server: **Client Access** issues client credentials: tokens that give an SRS client roles, such as an instructor with a squadron and a coalition. Roles and the rules that use them come from plugins. A client sends its token as `Auth` in its first message and gets an `AuthResult` back: its roles when accepted, or why it was refused or disconnected. Clients without a token, such as the stock client, connect exactly as before. Revoking a credential, or its expiry, disconnects its client. Five wrong tokens for a credential in a minute lock it for a minute; 30 unknown tokens from one address in a minute lock that address for unknown tokens only. The **Clients** page shows each client's credential and roles, and the REST API adds `/api/v1/client-credentials` and `/api/v1/client-roles`.
 - Web server: plugins built against `IL2-SRS-Server-Abstractions` 1.1.0 can define client roles (`AddClientRoles`), add admission rules that allow, flag or refuse a client (`AddClientAdmissionRule`), and look up a connected client's roles (`IClientRoles`).
 - Client: Global Settings › **Update source** names the GitHub repository the update check and the AutoUpdater use, as `owner/name`. **Default** goes back to the build's own. The "Update available" prompt says where the update comes from. When that isn't the build's default, the settings and the prompt warn that the installer runs as administrator, and the AutoUpdater asks before it downloads anything. A build sets its default without code changes (`msbuild /p:SrsUpdateRepository=owner/name`), so a fork's release updates from the fork; upstream's builds keep upstream's repository.
@@ -13,6 +14,10 @@
 - Web server: a plugin's client role can be shown to every client (`Visible`, plugin SDK 1.2.0). A connected client's account follows its credential: other clients are told when an admin changes its roles or revokes it. `/api/v1/client-roles` says which roles are visible. When the visible role `rci` is defined, the server tells clients `RCI_AVAILABLE`.
 - Client: a client the server vouches for as an RCI controller (its account has the `rci` role for the coalition it is on) counts as an RCI controller whatever its name, under the codename of its role, and has a check mark in the Roster. The name rule (`CODENAME___RCI`, `RCI_CODENAME`) works as before. The RCI status bar also shows on servers that send `RCI_AVAILABLE`.
 - Windows server: drops any account a client sends; it never shows one.
+
+### Changed
+
+- Client: when a voice transmission reaches SRS but plays on none of your radios, `clientlog.txt` now says so, with the sender, the frequency it was sent on and your radios' frequencies. Before, nothing was logged, so a player who couldn't hear one person had nothing to go on. Each player is logged at most once every 10 seconds.
 
 ### Fixed
 
