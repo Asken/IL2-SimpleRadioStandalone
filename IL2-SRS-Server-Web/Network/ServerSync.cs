@@ -627,27 +627,32 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             var authResult = session.TakePendingAuthResult();
             session.Send(authResult == null ? reply : ClientAuthResult.AppendTo(reply, authResult));
 
-            //send update to everyone
-            //Remove Client Radio Info
+            // Everyone is told about the client as it is registered, not as this message describes it: a SYNC
+            // after the first changes nothing, and a name or coalition changes only by an UPDATE, which the
+            // admission rules check.
+            if (!_clients.TryGetValue(message.Client.ClientGuid, out var registered) || registered == null)
+            {
+                return;
+            }
+
             var update = new NetworkMessage
             {
                 MsgType = NetworkMessage.MessageType.UPDATE,
                 Client = new SRClient
                 {
-                    ClientGuid = message.Client.ClientGuid,
-                    Coalition = message.Client.Coalition,
-                    GameState = message.Client.GameState,
-                    Name = message.Client.Name,
-                    AssignedCallsign = _callsignProvider.GetAssignedCallsign(message.Client.Name, message.Client.Coalition),
-                    AssignedVehicle = _callsignProvider.GetAssignedVehicle(message.Client.Name, message.Client.Coalition),
-                    AssignedAirfield = _callsignProvider.GetAssignedAirfield(message.Client.Name, message.Client.Coalition),
-                    // The account this server set when the client registered, never one from the message.
-                    Account = _clients.TryGetValue(message.Client.ClientGuid, out var registered) ? registered?.Account : null
+                    ClientGuid = registered.ClientGuid,
+                    Coalition = registered.Coalition,
+                    GameState = registered.GameState,
+                    Name = registered.Name,
+                    AssignedCallsign = registered.AssignedCallsign,
+                    AssignedVehicle = registered.AssignedVehicle,
+                    AssignedAirfield = registered.AssignedAirfield,
+                    Account = registered.Account
                 }
             };
 
             Multicast(update.Encode());
-            Logger.Trace($"Client sync: Guid {message.Client.ClientGuid}, name {message.Client.Name}, coalition {message.Client.Coalition}");
+            Logger.Trace($"Client sync: Guid {registered.ClientGuid}, name {registered.Name}, coalition {registered.Coalition}");
         }
 
         private void StartCallsignRefreshTimer()

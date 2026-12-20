@@ -613,6 +613,25 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
         }
 
         [Fact]
+        public async Task ASecondSyncDoesNotChangeTheClientOrGetPastTheRules()
+        {
+            using var watcher = await Connect(WatcherGuid, "Watcher", 1);
+            using var pilot = await Connect(PilotGuid, "Pilot", 1);
+            await watcher.ReadAvailable();
+
+            // A name the rules refuse, and another coalition, in a SYNC after the first.
+            await pilot.Send(Sync(PilotGuid, "REFUSE renamed", 2));
+
+            var seen = await watcher.ReadAvailable();
+            var update = Assert.Single(seen, m => Mentions(m, PilotGuid));
+            Assert.Equal("Pilot", update.GetProperty("Client").GetProperty("Name").GetString());
+            Assert.Equal(1, update.GetProperty("Client").GetProperty("Coalition").GetInt32());
+            Assert.DoesNotContain(watcher.Raw, line => line.Contains("REFUSE renamed", StringComparison.Ordinal));
+            Assert.Equal("Pilot", Client(PilotGuid).Name);
+            Assert.Equal(1, Client(PilotGuid).Coalition);
+        }
+
+        [Fact]
         public async Task AFlagIsReportedOnceWhileItApplies()
         {
             using var pilot = await Connect(PilotGuid, "FLAG pilot", 1);
