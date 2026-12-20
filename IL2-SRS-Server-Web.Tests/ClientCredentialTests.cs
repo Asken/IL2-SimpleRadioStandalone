@@ -1307,21 +1307,25 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
             var kenway = Issue("Kenway", TestRoles.ObserverRole());
             var hartmann = Issue("Hartmann", TestRoles.ObserverRole());
 
-            // Wrong secrets with Kenway's prefix: the fifth in a minute locks Kenway's credential.
+            // Wrong secrets with Kenway's prefix: after the fifth in a minute, more are refused as locked.
             for (var i = 0; i < ClientAccess.MaxCredentialFailures; i++)
             {
                 Assert.Equal("invalid", (await RefusedAtConnect(kenway + "x")).GetProperty("Reason").GetString());
             }
 
-            // Locked: even the right secret is refused for a minute.
-            Assert.Equal("locked", (await RefusedAtConnect(kenway)).GetProperty("Reason").GetString());
+            Assert.Equal("locked", (await RefusedAtConnect(kenway + "y")).GetProperty("Reason").GetString());
             Assert.Equal("too many failed attempts",
                 _events.Last(e => e.Type == "auth.client_credential_failed").Payload.GetProperty("reason").GetString());
+
+            // The lock is for guesses: Kenway, with the right secret, still gets in. A prefix is no secret, so
+            // someone who knows it must not be able to keep its owner out.
+            using var owner = await Connect(PilotGuid, "Kenway", 1, kenway);
+            Assert.Equal("Kenway", Access.GetCredential(PilotGuid).Owner);
 
             // Another credential from the same address, and clients without Auth, are not affected.
             using var other = await Connect(OtherGuid, "Hartmann", 1, hartmann);
             using var plain = await Connect(WatcherGuid, "Plain", 1);
-            Assert.Equal(2, State.GetClients().Count);
+            Assert.Equal(3, State.GetClients().Count);
         }
 
         [Fact]
