@@ -33,6 +33,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         private readonly ServerEvents _events;
         private readonly BanStore _banStore;
         private readonly ClientAccess _access;
+        private readonly MutedClients _muted = new MutedClients();
 
         private volatile UDPVoiceRouter _voiceRouter;
         private volatile ServerSync _serverSync;
@@ -71,7 +72,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 var port = ServerSettingsStore.Instance.GetServerPort();
 
                 var voiceRouter = new UDPVoiceRouter(_connectedClients, _events, port);
-                var serverSync = new ServerSync(_connectedClients, _banStore, _events, _access, port);
+                var serverSync = new ServerSync(_connectedClients, _banStore, _events, _access, _muted, port);
                 try
                 {
                     voiceRouter.Start();
@@ -202,6 +203,17 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             if (clientGuid == null || !_connectedClients.TryGetValue(clientGuid, out var client) || client == null)
             {
                 return false;
+            }
+
+            // Remembered apart from the client, so reconnecting doesn't undo it.
+            var address = (client.ClientSession as SRSClientSession)?.RemoteAddress;
+            if (muted)
+            {
+                _muted.Mute(client.ClientGuid, address, client.Name);
+            }
+            else
+            {
+                _muted.Unmute(client.ClientGuid, address, client.Name);
             }
 
             client.Muted = muted;

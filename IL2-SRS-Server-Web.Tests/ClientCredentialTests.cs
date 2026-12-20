@@ -724,6 +724,34 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
         }
 
         [Fact]
+        public async Task AMutedClientStaysMutedWhenItReconnects()
+        {
+            var first = await Connect(PilotGuid, "Pilot", 1);
+            Assert.True(State.SetClientMuted(PilotGuid, true));
+
+            // The same client again before the server noticed the old connection had gone.
+            var second = await Connect(PilotGuid, "Pilot", 1);
+            Assert.True(await first.IsClosed());
+            Assert.True(Client(PilotGuid).Muted);
+            first.Dispose();
+
+            // After a restart the SRS client has a new guid: the same name from the same address is still muted.
+            second.Dispose();
+            await WaitFor(() => Client(PilotGuid) == null);
+            using var restarted = await Connect(OtherGuid, "pilot", 1);
+            Assert.True(Client(OtherGuid).Muted);
+            using var neighbour = await Connect(WatcherGuid, "Neighbour", 1);
+            Assert.False(Client(WatcherGuid).Muted);
+
+            // Unmuted is remembered as well.
+            Assert.True(State.SetClientMuted(OtherGuid, false));
+            restarted.Dispose();
+            await WaitFor(() => Client(OtherGuid) == null);
+            using var again = await Connect(PilotGuid, "Pilot", 1);
+            Assert.False(Client(PilotGuid).Muted);
+        }
+
+        [Fact]
         public async Task AFlagIsReportedOnceWhileItApplies()
         {
             using var pilot = await Connect(PilotGuid, "FLAG pilot", 1);

@@ -26,6 +26,7 @@
 - Web server: a connection that sends more than 64 KB without finishing a message is closed. Before, the server kept everything it was sent until a line ended, so anyone who could reach the SRS port could use up its memory without ever registering. A client id longer than 22 characters is refused, and a name longer than 128 characters is cut.
 - Web server: one client can no longer silence voice for everyone. A client whose radio state had no radios made the server fail on every voice packet it routed, without logging anything, so nobody heard anyone until that client left.
 - Web server: voice is always heard as the client that sent it. Before, a modified client could name another player as the speaker, so listeners saw that player transmitting, and it got past a listener's own mute in the Pilot Roster.
+- Web server: a client an admin muted stays muted when it reconnects. Before, the mute was lost with the connection, so reconnecting undid it. The server now remembers the client by its id, and by its name and address, as the SRS client has a new id each time it starts. Mutes are kept until the client is unmuted or the server is restarted.
 
 ## IL2-SRS 1.0.6.0-beta.1
 

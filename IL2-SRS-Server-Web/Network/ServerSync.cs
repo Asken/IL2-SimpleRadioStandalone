@@ -25,6 +25,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         private readonly ConcurrentDictionary<string, SRClient> _clients;
         private readonly ServerEvents _events;
         private readonly ClientAccess _access;
+        private readonly MutedClients _muted;
 
         internal ServerEvents Events => _events;
 
@@ -43,9 +44,10 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         internal const int MaxClientNameLength = 128;
 
 
-        public ServerSync(ConcurrentDictionary<string, SRClient> connectedClients, BanStore banList,
-            ServerEvents events, ClientAccess access, int port) : base(IPAddress.Any, port)
+        internal ServerSync(ConcurrentDictionary<string, SRClient> connectedClients, BanStore banList,
+            ServerEvents events, ClientAccess access, MutedClients muted, int port) : base(IPAddress.Any, port)
         {
+            _muted = muted;
             _clients = connectedClients;
             _banList = banList;
             _events = events;
@@ -384,6 +386,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 }
 
                 srClient.ClientSession = state;
+                // A mute outlasts the connection it was set on.
+                srClient.Muted = _muted.IsMuted(srClient.ClientGuid, state.RemoteAddress, srClient.Name);
                 srClient.Account = _access.VisibleAccount(admission.Roles);
                 srClient.AssignedCallsign = _callsignProvider.GetAssignedCallsign(srClient.Name, srClient.Coalition);
                 srClient.AssignedVehicle = _callsignProvider.GetAssignedVehicle(srClient.Name, srClient.Coalition);
