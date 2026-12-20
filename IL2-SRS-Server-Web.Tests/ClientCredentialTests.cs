@@ -673,6 +673,29 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
         }
 
         [Fact]
+        public async Task AClientWithoutRadiosDoesNotStopVoiceForOthers()
+        {
+            using var speaker = await Connect(PilotGuid, "Speaker", 1);
+            using var listener = await Connect(OtherGuid, "Listener", 1);
+            using var listenerVoice = await OpenVoice(OtherGuid);
+            await listener.Send(RadioUpdate(OtherGuid, "Listener", 1, TunedState));
+            await WaitFor(() => Client(OtherGuid).GameState != null);
+
+            // A third client with a voice link, whose state has no radios, or radios that are null.
+            using var broken = await Connect(WatcherGuid, "Broken", 1);
+            using var brokenVoice = await OpenVoice(WatcherGuid);
+            await broken.Send(RadioUpdate(WatcherGuid, "Broken", 1, "{\"radios\":null}"));
+            await WaitFor(() => Client(WatcherGuid).GameState != null);
+            await SendVoice(PilotGuid, PilotGuid);
+            Assert.Equal(PilotGuid, (await ReceiveVoice(listenerVoice)).Guid);
+
+            await broken.Send(RadioUpdate(WatcherGuid, "Broken", 1, "{\"radios\":[null,null],\"unitId\":7}"));
+            await WaitFor(() => Client(WatcherGuid).GameState.unitId == 7);
+            await SendVoice(PilotGuid, PilotGuid);
+            Assert.Equal(PilotGuid, (await ReceiveVoice(listenerVoice)).Guid);
+        }
+
+        [Fact]
         public async Task AFlagIsReportedOnceWhileItApplies()
         {
             using var pilot = await Connect(PilotGuid, "FLAG pilot", 1);
@@ -1326,6 +1349,62 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
         private static string Update(int type, string guid, string name, int coalition) =>
             "{\"ServerType\":\"IL2-SRS\",\"Version\":\"1.0.5.1\",\"MsgType\":" + type + ",\"Client\":{\"ClientGuid\":\"" +
             guid + "\",\"Name\":\"" + name + "\",\"Coalition\":" + coalition + "}}";
+
+        /// <summary>A game state with one radio on <see cref="VoiceFrequency"/>, AM.</summary>
+        private const string TunedState = "{\"radios\":[{\"freq\":251000000.0,\"modulation\":0}],\"unitId\":1}";
+
+        private const double VoiceFrequency = 251000000.0;
+
+        /// <summary>A RADIO_UPDATE (3) about <paramref name="guid"/> with a game state.</summary>
+        private static string RadioUpdate(string guid, string name, int coalition, string gameState) =>
+            Update(3, guid, name, coalition).Replace("\"Coalition\":" + coalition + "}",
+                "\"Coalition\":" + coalition + ",\"GameState\":" + gameState + "}");
+
+        /// <summary>A UDP socket the server sends voice for <paramref name="guid"/> to: it has pinged and been answered.</summary>
+        private async Task<UdpClient> OpenVoice(string guid)
+        {
+            var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            await udp.SendAsync(Encoding.ASCII.GetBytes(guid), new IPEndPoint(IPAddress.Loopback, _srsPort),
+                TestContext.Current.CancellationToken);
+            using var timeout = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            Assert.Equal(guid, Encoding.ASCII.GetString((await udp.ReceiveAsync(timeout.Token)).Buffer));
+            return udp;
+        }
+
+        /// <summary>Sends a voice packet on <see cref="VoiceFrequency"/> as <paramref name="guid"/>, naming <paramref name="speakerGuid"/> as the speaker.</summary>
+        private async Task SendVoice(string guid, string speakerGuid)
+        {
+            var packet = new UDPVoicePacket
+            {
+                AudioPart1Bytes = new byte[10],
+                AudioPart1Length = 10,
+                Frequencies = new[] { VoiceFrequency },
+                Modulations = new byte[] { 0 },
+                UnitId = 1,
+                PacketNumber = 1,
+                GuidBytes = Encoding.ASCII.GetBytes(guid),
+                OriginalClientGuidBytes = Encoding.ASCII.GetBytes(speakerGuid)
+            }.EncodePacket();
+            using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            await udp.SendAsync(packet, new IPEndPoint(IPAddress.Loopback, _srsPort), TestContext.Current.CancellationToken);
+        }
+
+        /// <summary>The next voice packet the server sends to a socket; fails when none comes.</summary>
+        private static async Task<UDPVoicePacket> ReceiveVoice(UdpClient udp)
+        {
+            using var timeout = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            try
+            {
+                return UDPVoicePacket.DecodeVoicePacket((await udp.ReceiveAsync(timeout.Token)).Buffer);
+            }
+            catch (OperationCanceledException)
+            {
+                Assert.Fail("No voice packet arrived.");
+                return null;
+            }
+        }
 
         private static async Task WaitFor(Func<bool> condition)
         {
