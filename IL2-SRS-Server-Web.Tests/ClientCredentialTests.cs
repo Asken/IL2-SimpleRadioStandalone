@@ -632,6 +632,47 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
         }
 
         [Fact]
+        public async Task AConnectionThatNeverEndsItsMessageIsClosed()
+        {
+            using var endless = await Open();
+            var chunk = new string('x', 8 * 1024);
+            for (var sent = 0; sent <= SRSClientSession.MaxMessageLength; sent += chunk.Length)
+            {
+                await endless.SendRaw(chunk);
+            }
+
+            Assert.True(await endless.IsClosed());
+            await WaitFor(() => _events.Any(e => e.Message.EndsWith(": message too long", StringComparison.Ordinal)));
+
+            // A long line that does end is refused the same way, and the server goes on serving others.
+            using var oversized = await Open();
+            await oversized.Send(Sync(PilotGuid, new string('n', SRSClientSession.MaxMessageLength), 1));
+            Assert.True(await oversized.IsClosed());
+            using var pilot = await Connect(PilotGuid, "Pilot", 1);
+            Assert.Single(State.GetClients());
+        }
+
+        [Fact]
+        public async Task LongNamesAreCutAndLongClientIdsRefused()
+        {
+            using var watcher = await Connect(WatcherGuid, "Watcher", 1);
+            var longName = new string('n', ServerSync.MaxClientNameLength + 50);
+
+            using var pilot = await Connect(PilotGuid, longName, 1);
+            Assert.Equal(ServerSync.MaxClientNameLength, Client(PilotGuid).Name.Length);
+            await pilot.Send(Update(0, PilotGuid, "r" + longName, 1));
+            await WaitFor(() => Client(PilotGuid).Name.StartsWith('r'));
+            Assert.Equal(ServerSync.MaxClientNameLength, Client(PilotGuid).Name.Length);
+            await watcher.ReadAvailable();
+            Assert.DoesNotContain(watcher.Raw, line => line.Contains(longName, StringComparison.Ordinal));
+
+            using var refused = await Open();
+            await refused.Send(Sync(OtherGuid + "x", "Other", 1));
+            Assert.True(await refused.IsClosed());
+            Assert.Equal(2, State.GetClients().Count);
+        }
+
+        [Fact]
         public async Task AFlagIsReportedOnceWhileItApplies()
         {
             using var pilot = await Connect(PilotGuid, "FLAG pilot", 1);
@@ -1331,9 +1372,12 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
                 _reader = new StreamReader(tcp.GetStream(), Encoding.UTF8);
             }
 
-            public async Task Send(string json)
+            public Task Send(string json) => SendRaw(json + "\n");
+
+            /// <summary>Sends text as it is, without ending the line.</summary>
+            public async Task SendRaw(string text)
             {
-                var bytes = Encoding.UTF8.GetBytes(json + "\n");
+                var bytes = Encoding.UTF8.GetBytes(text);
                 try
                 {
                     await _tcp.GetStream().WriteAsync(bytes, TestContext.Current.CancellationToken);

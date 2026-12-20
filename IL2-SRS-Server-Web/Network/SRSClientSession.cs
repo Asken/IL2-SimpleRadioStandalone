@@ -23,6 +23,12 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             RegexOptions.CultureInvariant);
         private static readonly Regex Token = new(@"srsc_[A-Za-z0-9_\-]+", RegexOptions.CultureInvariant);
 
+        /// <summary>
+        /// The most characters one message (a line) may have. The largest a client sends, a radio update, is a
+        /// few thousand; a connection that sends more than this without ending the line is closed.
+        /// </summary>
+        internal const int MaxMessageLength = 64 * 1024;
+
         private readonly BanStore _banList;
 
         // Received data string.
@@ -115,22 +121,33 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             ((ServerSync)Server).HandleDisconnect(this);
         }
 
-        private List<(NetworkMessage Message, string Auth)> GetNetworkMessage()
+        /// <summary>
+        /// The complete messages in the buffer, which keeps only the unfinished line after them. False when a
+        /// line is longer than <see cref="MaxMessageLength"/>: the connection is to be closed.
+        /// </summary>
+        private bool TryTakeMessages(out List<(NetworkMessage Message, string Auth)> messages)
         {
-            var messages = new List<(NetworkMessage Message, string Auth)>();
-            //search for a \n, extract up to that \n and then remove from buffer
+            messages = new List<(NetworkMessage Message, string Auth)>();
             var content = _receiveBuffer.ToString();
-            while (content.Length > 2 && content.Contains("\n"))
+            var start = 0;
+            int end;
+            while ((end = content.IndexOf('\n', start)) >= 0)
             {
-                //extract message
-                var message = content.Substring(0, content.IndexOf("\n", StringComparison.Ordinal) + 1);
+                var length = end - start;
+                if (length > MaxMessageLength)
+                {
+                    return false;
+                }
 
-                //now clear from buffer
-                _receiveBuffer.Remove(0, message.Length);
+                var json = content.Substring(start, length).Trim();
+                start = end + 1;
+                if (json.Length == 0)
+                {
+                    continue;
+                }
 
                 try
                 {
-                    var json = message.Trim();
                     var networkMessage = JsonConvert.DeserializeObject<NetworkMessage>(json);
                     if (networkMessage != null)
                     {
@@ -141,21 +158,20 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 catch (Exception ex)
                 {
                     // Without the exception's stack and with any credential blanked: the line may carry Auth.
-                    Logger.Error($"Unable to process JSON from {RemoteAddress}: {Redact(ex.Message)}\n {Redact(message)}");
+                    Logger.Error($"Unable to process JSON from {RemoteAddress}: {Redact(ex.Message)}\n {Redact(json)}");
                 }
-
-                //load in next part
-                content = _receiveBuffer.ToString();
             }
 
-            return messages;
+            _receiveBuffer.Remove(0, start);
+            return _receiveBuffer.Length <= MaxMessageLength;
         }
 
         protected override void OnReceived(byte[] buffer, long offset, long size)
         {
             _receiveBuffer.Append(Encoding.UTF8.GetString(buffer, (int)offset, (int)size));
 
-            foreach (var (message, auth) in GetNetworkMessage())
+            var complete = TryTakeMessages(out var messages);
+            foreach (var (message, auth) in messages)
             {
                 // A refused client is disconnected; the rest of what it sent is dropped.
                 if (!IsConnected)
@@ -169,6 +185,18 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 }
 
                 ((ServerSync)Server).HandleMessage(this, message);
+            }
+
+            if (!complete && IsConnected)
+            {
+                Logger.Warn($"Disconnecting {RemoteAddress} ({SRSGuid ?? "not registered"}): it sent more than {MaxMessageLength} characters without ending the message");
+                _receiveBuffer.Clear();
+                if (SRSGuid == null)
+                {
+                    ((ServerSync)Server).Events.PublishConnectionRejected(RemoteAddress?.ToString(), "message too long");
+                }
+
+                Disconnect();
             }
         }
 
