@@ -613,6 +613,145 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
         }
 
         [Fact]
+        public async Task ASecondSyncDoesNotChangeTheClientOrGetPastTheRules()
+        {
+            using var watcher = await Connect(WatcherGuid, "Watcher", 1);
+            using var pilot = await Connect(PilotGuid, "Pilot", 1);
+            await watcher.ReadAvailable();
+
+            // A name the rules refuse, and another coalition, in a SYNC after the first.
+            await pilot.Send(Sync(PilotGuid, "REFUSE renamed", 2));
+
+            var seen = await watcher.ReadAvailable();
+            var update = Assert.Single(seen, m => Mentions(m, PilotGuid));
+            Assert.Equal("Pilot", update.GetProperty("Client").GetProperty("Name").GetString());
+            Assert.Equal(1, update.GetProperty("Client").GetProperty("Coalition").GetInt32());
+            Assert.DoesNotContain(watcher.Raw, line => line.Contains("REFUSE renamed", StringComparison.Ordinal));
+            Assert.Equal("Pilot", Client(PilotGuid).Name);
+            Assert.Equal(1, Client(PilotGuid).Coalition);
+        }
+
+        [Fact]
+        public async Task AConnectionThatNeverEndsItsMessageIsClosed()
+        {
+            using var endless = await Open();
+            var chunk = new string('x', 8 * 1024);
+            for (var sent = 0; sent <= SRSClientSession.MaxMessageLength; sent += chunk.Length)
+            {
+                await endless.SendRaw(chunk);
+            }
+
+            Assert.True(await endless.IsClosed());
+            await WaitFor(() => _events.Any(e => e.Message.EndsWith(": message too long", StringComparison.Ordinal)));
+
+            // A long line that does end is refused the same way, and the server goes on serving others.
+            using var oversized = await Open();
+            await oversized.Send(Sync(PilotGuid, new string('n', SRSClientSession.MaxMessageLength), 1));
+            Assert.True(await oversized.IsClosed());
+            using var pilot = await Connect(PilotGuid, "Pilot", 1);
+            Assert.Single(State.GetClients());
+        }
+
+        [Fact]
+        public async Task LongNamesAreCutAndLongClientIdsRefused()
+        {
+            using var watcher = await Connect(WatcherGuid, "Watcher", 1);
+            var longName = new string('n', ServerSync.MaxClientNameLength + 50);
+
+            using var pilot = await Connect(PilotGuid, longName, 1);
+            Assert.Equal(ServerSync.MaxClientNameLength, Client(PilotGuid).Name.Length);
+            await pilot.Send(Update(0, PilotGuid, "r" + longName, 1));
+            await WaitFor(() => Client(PilotGuid).Name.StartsWith('r'));
+            Assert.Equal(ServerSync.MaxClientNameLength, Client(PilotGuid).Name.Length);
+            await watcher.ReadAvailable();
+            Assert.DoesNotContain(watcher.Raw, line => line.Contains(longName, StringComparison.Ordinal));
+
+            using var refused = await Open();
+            await refused.Send(Sync(OtherGuid + "x", "Other", 1));
+            Assert.True(await refused.IsClosed());
+            Assert.Equal(2, State.GetClients().Count);
+        }
+
+        [Fact]
+        public async Task AClientWithoutRadiosDoesNotStopVoiceForOthers()
+        {
+            using var speaker = await Connect(PilotGuid, "Speaker", 1);
+            using var listener = await Connect(OtherGuid, "Listener", 1);
+            using var listenerVoice = await OpenVoice(OtherGuid);
+            await listener.Send(RadioUpdate(OtherGuid, "Listener", 1, TunedState));
+            await WaitFor(() => Client(OtherGuid).GameState != null);
+
+            // A third client with a voice link, whose state has no radios, or radios that are null.
+            using var broken = await Connect(WatcherGuid, "Broken", 1);
+            using var brokenVoice = await OpenVoice(WatcherGuid);
+            await broken.Send(RadioUpdate(WatcherGuid, "Broken", 1, "{\"radios\":null}"));
+            await WaitFor(() => Client(WatcherGuid).GameState != null);
+            await SendVoice(PilotGuid, PilotGuid);
+            Assert.Equal(PilotGuid, (await ReceiveVoice(listenerVoice)).Guid);
+
+            await broken.Send(RadioUpdate(WatcherGuid, "Broken", 1, "{\"radios\":[null,null],\"unitId\":7}"));
+            await WaitFor(() => Client(WatcherGuid).GameState.unitId == 7);
+            await SendVoice(PilotGuid, PilotGuid);
+            Assert.Equal(PilotGuid, (await ReceiveVoice(listenerVoice)).Guid);
+        }
+
+        [Fact]
+        public async Task VoiceIsAlwaysHeardAsTheClientThatSentIt()
+        {
+            using var speaker = await Connect(PilotGuid, "Speaker", 1);
+            using var listener = await Connect(OtherGuid, "Listener", 1);
+            using var bystander = await Connect(WatcherGuid, "Bystander", 1);
+            using var listenerVoice = await OpenVoice(OtherGuid);
+            await listener.Send(RadioUpdate(OtherGuid, "Listener", 1, TunedState));
+            await WaitFor(() => Client(OtherGuid).GameState != null);
+
+            // The speaker names another client as the one speaking.
+            await SendVoice(PilotGuid, WatcherGuid);
+
+            var heard = await ReceiveVoice(listenerVoice);
+            Assert.Equal(PilotGuid, heard.Guid);
+            Assert.Equal(PilotGuid, heard.OriginalClientGuid);
+
+            // Something too short to be voice, ending in the speaker's guid, is dropped.
+            using (var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
+            {
+                await udp.SendAsync(Encoding.ASCII.GetBytes("x" + PilotGuid), new IPEndPoint(IPAddress.Loopback, _srsPort),
+                    TestContext.Current.CancellationToken);
+            }
+
+            await SendVoice(PilotGuid, PilotGuid);
+            Assert.Equal(PilotGuid, (await ReceiveVoice(listenerVoice)).OriginalClientGuid);
+        }
+
+        [Fact]
+        public async Task AMutedClientStaysMutedWhenItReconnects()
+        {
+            var first = await Connect(PilotGuid, "Pilot", 1);
+            Assert.True(State.SetClientMuted(PilotGuid, true));
+
+            // The same client again before the server noticed the old connection had gone.
+            var second = await Connect(PilotGuid, "Pilot", 1);
+            Assert.True(await first.IsClosed());
+            Assert.True(Client(PilotGuid).Muted);
+            first.Dispose();
+
+            // After a restart the SRS client has a new guid: the same name from the same address is still muted.
+            second.Dispose();
+            await WaitFor(() => Client(PilotGuid) == null);
+            using var restarted = await Connect(OtherGuid, "pilot", 1);
+            Assert.True(Client(OtherGuid).Muted);
+            using var neighbour = await Connect(WatcherGuid, "Neighbour", 1);
+            Assert.False(Client(WatcherGuid).Muted);
+
+            // Unmuted is remembered as well.
+            Assert.True(State.SetClientMuted(OtherGuid, false));
+            restarted.Dispose();
+            await WaitFor(() => Client(OtherGuid) == null);
+            using var again = await Connect(PilotGuid, "Pilot", 1);
+            Assert.False(Client(PilotGuid).Muted);
+        }
+
+        [Fact]
         public async Task AFlagIsReportedOnceWhileItApplies()
         {
             using var pilot = await Connect(PilotGuid, "FLAG pilot", 1);
@@ -1168,21 +1307,25 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
             var kenway = Issue("Kenway", TestRoles.ObserverRole());
             var hartmann = Issue("Hartmann", TestRoles.ObserverRole());
 
-            // Wrong secrets with Kenway's prefix: the fifth in a minute locks Kenway's credential.
+            // Wrong secrets with Kenway's prefix: after the fifth in a minute, more are refused as locked.
             for (var i = 0; i < ClientAccess.MaxCredentialFailures; i++)
             {
                 Assert.Equal("invalid", (await RefusedAtConnect(kenway + "x")).GetProperty("Reason").GetString());
             }
 
-            // Locked: even the right secret is refused for a minute.
-            Assert.Equal("locked", (await RefusedAtConnect(kenway)).GetProperty("Reason").GetString());
+            Assert.Equal("locked", (await RefusedAtConnect(kenway + "y")).GetProperty("Reason").GetString());
             Assert.Equal("too many failed attempts",
                 _events.Last(e => e.Type == "auth.client_credential_failed").Payload.GetProperty("reason").GetString());
+
+            // The lock is for guesses: Kenway, with the right secret, still gets in. A prefix is no secret, so
+            // someone who knows it must not be able to keep its owner out.
+            using var owner = await Connect(PilotGuid, "Kenway", 1, kenway);
+            Assert.Equal("Kenway", Access.GetCredential(PilotGuid).Owner);
 
             // Another credential from the same address, and clients without Auth, are not affected.
             using var other = await Connect(OtherGuid, "Hartmann", 1, hartmann);
             using var plain = await Connect(WatcherGuid, "Plain", 1);
-            Assert.Equal(2, State.GetClients().Count);
+            Assert.Equal(3, State.GetClients().Count);
         }
 
         [Fact]
@@ -1267,6 +1410,62 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
             "{\"ServerType\":\"IL2-SRS\",\"Version\":\"1.0.5.1\",\"MsgType\":" + type + ",\"Client\":{\"ClientGuid\":\"" +
             guid + "\",\"Name\":\"" + name + "\",\"Coalition\":" + coalition + "}}";
 
+        /// <summary>A game state with one radio on <see cref="VoiceFrequency"/>, AM.</summary>
+        private const string TunedState = "{\"radios\":[{\"freq\":251000000.0,\"modulation\":0}],\"unitId\":1}";
+
+        private const double VoiceFrequency = 251000000.0;
+
+        /// <summary>A RADIO_UPDATE (3) about <paramref name="guid"/> with a game state.</summary>
+        private static string RadioUpdate(string guid, string name, int coalition, string gameState) =>
+            Update(3, guid, name, coalition).Replace("\"Coalition\":" + coalition + "}",
+                "\"Coalition\":" + coalition + ",\"GameState\":" + gameState + "}");
+
+        /// <summary>A UDP socket the server sends voice for <paramref name="guid"/> to: it has pinged and been answered.</summary>
+        private async Task<UdpClient> OpenVoice(string guid)
+        {
+            var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            await udp.SendAsync(Encoding.ASCII.GetBytes(guid), new IPEndPoint(IPAddress.Loopback, _srsPort),
+                TestContext.Current.CancellationToken);
+            using var timeout = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            Assert.Equal(guid, Encoding.ASCII.GetString((await udp.ReceiveAsync(timeout.Token)).Buffer));
+            return udp;
+        }
+
+        /// <summary>Sends a voice packet on <see cref="VoiceFrequency"/> as <paramref name="guid"/>, naming <paramref name="speakerGuid"/> as the speaker.</summary>
+        private async Task SendVoice(string guid, string speakerGuid)
+        {
+            var packet = new UDPVoicePacket
+            {
+                AudioPart1Bytes = new byte[10],
+                AudioPart1Length = 10,
+                Frequencies = new[] { VoiceFrequency },
+                Modulations = new byte[] { 0 },
+                UnitId = 1,
+                PacketNumber = 1,
+                GuidBytes = Encoding.ASCII.GetBytes(guid),
+                OriginalClientGuidBytes = Encoding.ASCII.GetBytes(speakerGuid)
+            }.EncodePacket();
+            using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            await udp.SendAsync(packet, new IPEndPoint(IPAddress.Loopback, _srsPort), TestContext.Current.CancellationToken);
+        }
+
+        /// <summary>The next voice packet the server sends to a socket; fails when none comes.</summary>
+        private static async Task<UDPVoicePacket> ReceiveVoice(UdpClient udp)
+        {
+            using var timeout = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            try
+            {
+                return UDPVoicePacket.DecodeVoicePacket((await udp.ReceiveAsync(timeout.Token)).Buffer);
+            }
+            catch (OperationCanceledException)
+            {
+                Assert.Fail("No voice packet arrived.");
+                return null;
+            }
+        }
+
         private static async Task WaitFor(Func<bool> condition)
         {
             for (var i = 0; i < 100 && !condition(); i++)
@@ -1312,9 +1511,12 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
                 _reader = new StreamReader(tcp.GetStream(), Encoding.UTF8);
             }
 
-            public async Task Send(string json)
+            public Task Send(string json) => SendRaw(json + "\n");
+
+            /// <summary>Sends text as it is, without ending the line.</summary>
+            public async Task SendRaw(string text)
             {
-                var bytes = Encoding.UTF8.GetBytes(json + "\n");
+                var bytes = Encoding.UTF8.GetBytes(text);
                 try
                 {
                     await _tcp.GetStream().WriteAsync(bytes, TestContext.Current.CancellationToken);

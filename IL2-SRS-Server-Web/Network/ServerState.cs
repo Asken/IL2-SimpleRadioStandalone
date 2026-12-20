@@ -33,6 +33,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         private readonly ServerEvents _events;
         private readonly BanStore _banStore;
         private readonly ClientAccess _access;
+        private readonly MutedClients _muted = new MutedClients();
 
         private volatile UDPVoiceRouter _voiceRouter;
         private volatile ServerSync _serverSync;
@@ -71,7 +72,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 var port = ServerSettingsStore.Instance.GetServerPort();
 
                 var voiceRouter = new UDPVoiceRouter(_connectedClients, _events, port);
-                var serverSync = new ServerSync(_connectedClients, _banStore, _events, _access, port);
+                var serverSync = new ServerSync(_connectedClients, _banStore, _events, _access, _muted, port);
                 try
                 {
                     voiceRouter.Start();
@@ -204,6 +205,17 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 return false;
             }
 
+            // Remembered apart from the client, so reconnecting doesn't undo it.
+            var address = (client.ClientSession as SRSClientSession)?.RemoteAddress;
+            if (muted)
+            {
+                _muted.Mute(client.ClientGuid, address, client.Name);
+            }
+            else
+            {
+                _muted.Unmute(client.ClientGuid, address, client.Name);
+            }
+
             client.Muted = muted;
             _events.PublishClientsChanged();
             return true;
@@ -230,22 +242,31 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
 
             Task.Run(async () =>
             {
+                string lastError = null;
                 while (!cancellation.IsCancellationRequested)
                 {
                     if (ServerSettingsStore.Instance.GetGeneralSetting(ServerSettingsKeys.CLIENT_EXPORT_ENABLED)
                         .BoolValue)
                     {
-                        var data = new ClientListExport
-                            { Clients = _connectedClients.Values, ServerVersion = ReleaseMetadata.Version };
-                        var json = JsonConvert.SerializeObject(data,
-                            new JsonSerializerSettings { ContractResolver = new JsonNetworkPropertiesResolver() }) + "\n";
+                        // Whatever goes wrong (no permission, a path that is a folder, a client that can't be
+                        // written) is logged and tried again: an exception here would end the export for good.
                         try
                         {
+                            var data = new ClientListExport
+                                { Clients = _connectedClients.Values, ServerVersion = ReleaseMetadata.Version };
+                            var json = JsonConvert.SerializeObject(data,
+                                new JsonSerializerSettings { ContractResolver = new JsonNetworkPropertiesResolver() }) + "\n";
                             File.WriteAllText(exportFilePath, json);
+                            lastError = null;
                         }
-                        catch (IOException e)
+                        catch (Exception e)
                         {
-                            Logger.Error(e);
+                            // Once per problem, not every 5 seconds.
+                            if (lastError != e.Message)
+                            {
+                                lastError = e.Message;
+                                Logger.Error(e, $"Could not write the client list to \"{exportFilePath}\"; trying again every 5 seconds");
+                            }
                         }
                     }
 

@@ -25,6 +25,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         private readonly ConcurrentDictionary<string, SRClient> _clients;
         private readonly ServerEvents _events;
         private readonly ClientAccess _access;
+        private readonly MutedClients _muted;
 
         internal ServerEvents Events => _events;
 
@@ -36,10 +37,17 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         private bool? _lastBroadcastPilotRosterAvailability;
         private Timer _callsignRefreshTimer;
 
+        /// <summary>A client guid is 22 characters, as voice packets carry it; a longer one is refused.</summary>
+        internal const int MaxClientGuidLength = 22;
 
-        public ServerSync(ConcurrentDictionary<string, SRClient> connectedClients, BanStore banList,
-            ServerEvents events, ClientAccess access, int port) : base(IPAddress.Any, port)
+        /// <summary>A longer client name is cut to this many characters before it is used or sent on.</summary>
+        internal const int MaxClientNameLength = 128;
+
+
+        internal ServerSync(ConcurrentDictionary<string, SRClient> connectedClients, BanStore banList,
+            ServerEvents events, ClientAccess access, MutedClients muted, int port) : base(IPAddress.Any, port)
         {
+            _muted = muted;
             _clients = connectedClients;
             _banList = banList;
             _events = events;
@@ -196,6 +204,18 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 // Only this server sets accounts: whatever a client sends in one is dropped before it is read.
                 ClientAccount.RemoveClaims(message);
 
+                // Every client is sent every other client's name: one client can't make that arbitrarily large.
+                if (message.Client.Name != null && message.Client.Name.Length > MaxClientNameLength)
+                {
+                    message.Client.Name = message.Client.Name.Substring(0, MaxClientNameLength);
+                }
+
+                // The voice router reads every client's radios for every packet: a state without them hears nothing.
+                if (message.Client.GameState != null && message.Client.GameState.radios == null)
+                {
+                    message.Client.GameState.radios = Array.Empty<RadioInformation>();
+                }
+
                 // A connection speaks only for the guid it registered; anything about another client is dropped.
                 if (state.SRSGuid != null &&
                     !string.Equals(message.Client.ClientGuid, state.SRSGuid, StringComparison.Ordinal))
@@ -281,6 +301,15 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 return false;
             }
 
+            if (srClient.ClientGuid.Length > MaxClientGuidLength)
+            {
+                Logger.Warn($"Disconnecting {state.RemoteAddress}: its client guid has {srClient.ClientGuid.Length} characters");
+                _events.PublishConnectionRejected(state.RemoteAddress?.ToString(), "client id too long");
+                state.Auth = null;
+                state.Disconnect();
+                return false;
+            }
+
             SRSClientSession takeover = null;
             if (_clients.TryGetValue(srClient.ClientGuid, out var existing) &&
                 existing.ClientSession is SRSClientSession owner && !ReferenceEquals(owner, state))
@@ -357,6 +386,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 }
 
                 srClient.ClientSession = state;
+                // A mute outlasts the connection it was set on.
+                srClient.Muted = _muted.IsMuted(srClient.ClientGuid, state.RemoteAddress, srClient.Name);
                 srClient.Account = _access.VisibleAccount(admission.Roles);
                 srClient.AssignedCallsign = _callsignProvider.GetAssignedCallsign(srClient.Name, srClient.Coalition);
                 srClient.AssignedVehicle = _callsignProvider.GetAssignedVehicle(srClient.Name, srClient.Coalition);
@@ -602,9 +633,12 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         private string PrettyPrint(RadioInformation[] radios)
         {
             StringBuilder sb = new StringBuilder();
-            foreach(var radio in radios)
+            foreach(var radio in radios ?? Array.Empty<RadioInformation>())
             {
-                sb.Append($"CH-{radio.channel} ({radio.freq}) ");
+                if (radio != null)
+                {
+                    sb.Append($"CH-{radio.channel} ({radio.freq}) ");
+                }
             }
             return sb.ToString(); 
         }
@@ -627,27 +661,32 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             var authResult = session.TakePendingAuthResult();
             session.Send(authResult == null ? reply : ClientAuthResult.AppendTo(reply, authResult));
 
-            //send update to everyone
-            //Remove Client Radio Info
+            // Everyone is told about the client as it is registered, not as this message describes it: a SYNC
+            // after the first changes nothing, and a name or coalition changes only by an UPDATE, which the
+            // admission rules check.
+            if (!_clients.TryGetValue(message.Client.ClientGuid, out var registered) || registered == null)
+            {
+                return;
+            }
+
             var update = new NetworkMessage
             {
                 MsgType = NetworkMessage.MessageType.UPDATE,
                 Client = new SRClient
                 {
-                    ClientGuid = message.Client.ClientGuid,
-                    Coalition = message.Client.Coalition,
-                    GameState = message.Client.GameState,
-                    Name = message.Client.Name,
-                    AssignedCallsign = _callsignProvider.GetAssignedCallsign(message.Client.Name, message.Client.Coalition),
-                    AssignedVehicle = _callsignProvider.GetAssignedVehicle(message.Client.Name, message.Client.Coalition),
-                    AssignedAirfield = _callsignProvider.GetAssignedAirfield(message.Client.Name, message.Client.Coalition),
-                    // The account this server set when the client registered, never one from the message.
-                    Account = _clients.TryGetValue(message.Client.ClientGuid, out var registered) ? registered?.Account : null
+                    ClientGuid = registered.ClientGuid,
+                    Coalition = registered.Coalition,
+                    GameState = registered.GameState,
+                    Name = registered.Name,
+                    AssignedCallsign = registered.AssignedCallsign,
+                    AssignedVehicle = registered.AssignedVehicle,
+                    AssignedAirfield = registered.AssignedAirfield,
+                    Account = registered.Account
                 }
             };
 
             Multicast(update.Encode());
-            Logger.Trace($"Client sync: Guid {message.Client.ClientGuid}, name {message.Client.Name}, coalition {message.Client.Coalition}");
+            Logger.Trace($"Client sync: Guid {registered.ClientGuid}, name {registered.Name}, coalition {registered.Coalition}");
         }
 
         private void StartCallsignRefreshTimer()

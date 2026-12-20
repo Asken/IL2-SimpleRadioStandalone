@@ -249,7 +249,9 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                                 try
                                 {
                                     //decode
-                                    var udpVoicePacket = UDPVoicePacket.DecodeVoicePacket(udpPacket.RawBytes);
+                                    var udpVoicePacket = SetSpeaker(udpPacket.RawBytes)
+                                        ? UDPVoicePacket.DecodeVoicePacket(udpPacket.RawBytes)
+                                        : null;
 
                                     if (udpVoicePacket != null)
                                         //magical ping ignore message 4 - its an empty voip packet to intialise VoIP if
@@ -329,6 +331,25 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 {
                     Logger.Info("Error processing Sending Queue UDP Packet: " + ex.Message);
                 }
+        }
+
+        /// <summary>
+        /// Names the sender as the speaker of a voice packet: receivers show, and mute, the client in the
+        /// transmission guid, which is only checked here by being overwritten with the guid the packet was
+        /// accepted for. Nothing relays another client's voice, so the two are always the same. False for a
+        /// packet too short to be voice.
+        /// </summary>
+        internal static bool SetSpeaker(byte[] rawPacket)
+        {
+            if (rawPacket == null ||
+                rawPacket.Length < UDPVoicePacket.PacketHeaderLength + UDPVoicePacket.FixedPacketLength)
+            {
+                return false;
+            }
+
+            Buffer.BlockCopy(rawPacket, rawPacket.Length - UDPVoicePacket.GuidLength, rawPacket,
+                rawPacket.Length - 2 * UDPVoicePacket.GuidLength, UDPVoicePacket.GuidLength);
+            return true;
         }
 
         private RadioCollisionResult ApplyRadioCollisionState(UDPVoicePacket voicePacket, byte[] rawPacket,
@@ -411,21 +432,29 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
 
                             if (radioInfo != null)
                             {
-                                for (int i = 0; i < udpVoice.Frequencies.Length; i++)
+                                // One receiver's state can't stop the packet reaching the others.
+                                try
                                 {
-                                    RadioReceivingState radioReceivingState = null;
-                                    var receivingRadio = radioInfo.CanHearTransmission(udpVoice.Frequencies[i],
-                                        (RadioInformation.Modulation)udpVoice.Modulations[i],
-                                        senderUnitId,
-                                        senderVehicleId,
-                                        _emptyBlockedRadios,
-                                        out radioReceivingState);
-
-                                    //only send if we can hear!
-                                    if (receivingRadio != null)
+                                    for (int i = 0; i < udpVoice.Frequencies.Length; i++)
                                     {
-                                        outgoingList.Add(ip);
+                                        RadioReceivingState radioReceivingState = null;
+                                        var receivingRadio = radioInfo.CanHearTransmission(udpVoice.Frequencies[i],
+                                            (RadioInformation.Modulation)udpVoice.Modulations[i],
+                                            senderUnitId,
+                                            senderVehicleId,
+                                            _emptyBlockedRadios,
+                                            out radioReceivingState);
+
+                                        //only send if we can hear!
+                                        if (receivingRadio != null)
+                                        {
+                                            outgoingList.Add(ip);
+                                        }
                                     }
+                                }
+                                catch (Exception)
+                                {
+                                    //dont log, slows down too much...
                                 }
                             }
                         }

@@ -72,7 +72,10 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
         /// <summary>The rule name in events about credential checks.</summary>
         public const string CredentialRule = "credential";
 
-        /// <summary>Failed attempts with one credential's prefix in a minute before the credential is locked.</summary>
+        /// <summary>
+        /// Failed attempts with one credential's prefix in a minute before wrong tokens with that prefix are
+        /// refused as locked.
+        /// </summary>
         internal const int MaxCredentialFailures = 5;
 
         /// <summary>
@@ -784,7 +787,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
         /// <summary>
         /// The active credential for a token, or null after publishing why not; <paramref name="failure"/> is then
         /// the reason code for the client. Failures are counted per credential when the token has the prefix of
-        /// one, so a lockout doesn't reach others behind the same address, and per address otherwise.
+        /// one, so a lockout doesn't reach others behind the same address, and per address otherwise. A lockout
+        /// refuses further wrong tokens; the right one is still accepted.
         /// </summary>
         private ClientCredentialRecord CheckToken(string auth, IPAddress ip, SRClient client, DateTime now,
             out string failure)
@@ -797,17 +801,20 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Access
                 : ip != null
                     ? _addressFailures.GetOrAdd(ip, _ => new FailureCount(MaxAddressFailures))
                     : null;
-            if (failures != null && failures.IsBlocked(now))
-            {
-                failure = ClientAuthResult.Locked;
-                PublishCredentialFailed(client, ip, "too many failed attempts", owner);
-                return null;
-            }
-
             ClientCredentialRecord credential = null;
             if (owner != null)
             {
                 snapshot.ByHash.TryGetValue(Convert.ToHexString(ClientCredentialStore.Hash(auth)), out credential);
+            }
+
+            // A lock refuses wrong secrets, not the right one: a prefix is no secret (the admin UI and events
+            // show it), so whoever knows one could otherwise keep its owner out by guessing. The secret is 32
+            // random bytes, so answering the right one while locked gives a guesser nothing.
+            if (credential == null && failures != null && failures.IsBlocked(now))
+            {
+                failure = ClientAuthResult.Locked;
+                PublishCredentialFailed(client, ip, "too many failed attempts", owner);
+                return null;
             }
 
             // Revoked and expired are only told once the secret matched; a wrong secret is just invalid.
