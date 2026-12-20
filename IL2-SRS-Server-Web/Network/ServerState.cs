@@ -242,22 +242,31 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
 
             Task.Run(async () =>
             {
+                string lastError = null;
                 while (!cancellation.IsCancellationRequested)
                 {
                     if (ServerSettingsStore.Instance.GetGeneralSetting(ServerSettingsKeys.CLIENT_EXPORT_ENABLED)
                         .BoolValue)
                     {
-                        var data = new ClientListExport
-                            { Clients = _connectedClients.Values, ServerVersion = ReleaseMetadata.Version };
-                        var json = JsonConvert.SerializeObject(data,
-                            new JsonSerializerSettings { ContractResolver = new JsonNetworkPropertiesResolver() }) + "\n";
+                        // Whatever goes wrong (no permission, a path that is a folder, a client that can't be
+                        // written) is logged and tried again: an exception here would end the export for good.
                         try
                         {
+                            var data = new ClientListExport
+                                { Clients = _connectedClients.Values, ServerVersion = ReleaseMetadata.Version };
+                            var json = JsonConvert.SerializeObject(data,
+                                new JsonSerializerSettings { ContractResolver = new JsonNetworkPropertiesResolver() }) + "\n";
                             File.WriteAllText(exportFilePath, json);
+                            lastError = null;
                         }
-                        catch (IOException e)
+                        catch (Exception e)
                         {
-                            Logger.Error(e);
+                            // Once per problem, not every 5 seconds.
+                            if (lastError != e.Message)
+                            {
+                                lastError = e.Message;
+                                Logger.Error(e, $"Could not write the client list to \"{exportFilePath}\"; trying again every 5 seconds");
+                            }
                         }
                     }
 

@@ -27,6 +27,7 @@
 - Web server: one client can no longer silence voice for everyone. A client whose radio state had no radios made the server fail on every voice packet it routed, without logging anything, so nobody heard anyone until that client left.
 - Web server: voice is always heard as the client that sent it. Before, a modified client could name another player as the speaker, so listeners saw that player transmitting, and it got past a listener's own mute in the Pilot Roster.
 - Web server: a client an admin muted stays muted when it reconnects. Before, the mute was lost with the connection, so reconnecting undid it. The server now remembers the client by its id, and by its name and address, as the SRS client has a new id each time it starts. Mutes are kept until the client is unmuted or the server is restarted.
+- Web server: **Auto Export List** keeps going after a write fails. Before, only some failures were survived: no permission to write the file, for example, stopped the export until the server was restarted, with nothing in the log. The failure is now logged once and the export tried again every 5 seconds.
 
 ## IL2-SRS 1.0.6.0-beta.1
 

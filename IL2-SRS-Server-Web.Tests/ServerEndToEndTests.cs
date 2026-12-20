@@ -345,6 +345,28 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
         }
 
         [Fact]
+        public async Task TheClientListExportGoesOnAfterAWriteFails()
+        {
+            var token = TestContext.Current.CancellationToken;
+            var admin = _app.Services.GetRequiredService<Admin.ServerAdminService>();
+            var export = _data.File("clients-list.json");
+
+            // A folder where the file should be: writing fails, and not with an IOException.
+            Directory.CreateDirectory(export);
+            Assert.Null(admin.SetSetting(Common.Setting.ServerSettingsKeys.CLIENT_EXPORT_ENABLED, "true", "test"));
+            Assert.Null(admin.Restart("test"));
+            await Task.Delay(500, token);
+
+            Directory.Delete(export);
+            for (var i = 0; i < 80 && !File.Exists(export); i++)
+            {
+                await Task.Delay(100, token);
+            }
+
+            Assert.True(File.Exists(export), "The export stopped after it failed once.");
+        }
+
+        [Fact]
         public async Task AnAccountAClientSendsIsNotPassedOnToOtherClients()
         {
             var token = TestContext.Current.CancellationToken;
