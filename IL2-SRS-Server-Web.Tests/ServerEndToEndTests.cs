@@ -388,6 +388,12 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
                          "plugin-data/integrations/config.json", "list.json:stream"
                      })
             {
+                // A UNC path is only a path on Windows: elsewhere it is a file name with backslashes in it.
+                if (path.StartsWith(@"\\") && !OperatingSystem.IsWindows())
+                {
+                    continue;
+                }
+
                 var (status, body) = await Set("CLIENT_EXPORT_FILE_PATH", path);
                 Assert.True(status == HttpStatusCode.BadRequest, $"{path} was accepted");
                 Assert.Contains("CLIENT_EXPORT_FILE_PATH", body);
