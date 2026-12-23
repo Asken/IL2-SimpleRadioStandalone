@@ -54,7 +54,7 @@ Open http://localhost:8080 and log in with the admin password. Clients connect t
 ## Tags
 
 - `preview`: the latest preview build.
-- `<version>-preview`: a specific preview build, e.g. `1.0.5.1-preview`.
+- `<version>-preview`: a specific preview build, e.g. `1.0.6.0-preview`.
 
 Images are `linux/amd64`.
 
