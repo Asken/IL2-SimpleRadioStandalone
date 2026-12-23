@@ -30,6 +30,9 @@
 - Web server: **Auto Export List** keeps going after a write fails. Before, only some failures were survived: no permission to write the file, for example, stopped the export until the server was restarted, with nothing in the log. The failure is now logged once and the export tried again every 5 seconds.
 - Web server: a locked client credential still accepts its own token. Before, five wrong tokens with a credential's prefix kept its owner out for a minute as well, and whoever knew the prefix (it is shown in the admin UI and in events) could keep that up for as long as they liked. Wrong tokens are still refused as locked.
 - Web server: **Export File** and **Pilot Roster JSON**, when set in the admin UI or through the API, must be a file inside the data directory, and the export file a `.json` one that is not a file the server or a plugin uses. Before, an API key with the write scope could make the server, which runs as SYSTEM as a Windows service, overwrite any file every 5 seconds or open any path. Values already stored keep working. For a file elsewhere, set `SRS_CLIENT_EXPORT_FILE_PATH` or `SRS_ASSIGNED_CALLSIGNS_JSON_FILE` where the server is started.
+- Client: clicking **Rename** on a controls profile without changing the name no longer removes the profile and closes SRS, and changing only the capitals no longer deletes its key bindings.
+- Client: creating, copying or renaming a controls profile to a name that is already in use is now refused. Before, the old profile was overwritten, and a profile named "global" replaced SRS's main settings.
+- Client: a controls profile that can't be read is now kept as a `.cfg.bak` file and SRS tells you about it. Before, it was replaced with an empty one without a word.
 
 ## IL2-SRS 1.0.6.0-beta.1
 
