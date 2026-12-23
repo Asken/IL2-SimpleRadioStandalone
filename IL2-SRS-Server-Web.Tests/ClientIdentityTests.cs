@@ -13,6 +13,9 @@ using Ciribob.IL2.SimpleRadio.Standalone.Server.Hosting;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Network;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
+using NLog;
+using NLog.Config;
+using NLog.Targets;
 using Xunit;
 
 namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
@@ -137,6 +140,43 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
 
                 await own.SendAsync(Encoding.ASCII.GetBytes(PilotGuid), server, token);
                 Assert.Equal(PilotGuid, Encoding.ASCII.GetString(await Receive(own, TimeSpan.FromSeconds(5))));
+            }
+        }
+
+        [Fact]
+        public async Task VoiceFromAnotherAddressThanTheConnectionIsLoggedOnce()
+        {
+            using var pilot = await Connect(PilotGuid, "Pilot", 1);
+            var server = new IPEndPoint(IPAddress.Loopback, _srsPort);
+            var token = TestContext.Current.CancellationToken;
+
+            var log = new MemoryTarget("voice-from-elsewhere") { Layout = "${level}|${message}" };
+            var rule = new LoggingRule("*", NLog.LogLevel.Warn, log);
+            var previous = LogManager.Configuration;
+            var configuration = previous ?? new LoggingConfiguration();
+            configuration.LoggingRules.Add(rule);
+            LogManager.Configuration = configuration;
+            try
+            {
+                using var elsewhere = new UdpClient(new IPEndPoint(Elsewhere, 0));
+                await elsewhere.SendAsync(Encoding.ASCII.GetBytes(PilotGuid), server, token);
+                await elsewhere.SendAsync(VoicePacket(PilotGuid), server, token);
+                await elsewhere.SendAsync(VoicePacket(PilotGuid), server, token);
+
+                // Voice from the connection's own address is handled after the ones above.
+                using var own = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+                await own.SendAsync(VoicePacket(PilotGuid), server, token);
+                await WaitFor(() => Client(PilotGuid).VoipPort != null);
+
+                var warning = Assert.Single(log.Logs, line => line.Contains("Dropping voice", StringComparison.Ordinal));
+                Assert.StartsWith("Warn|", warning);
+                Assert.Contains(PilotGuid, warning);
+                Assert.Contains(Elsewhere.ToString(), warning);
+            }
+            finally
+            {
+                configuration.LoggingRules.Remove(rule);
+                LogManager.Configuration = previous;
             }
         }
 

@@ -689,10 +689,26 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
             await SendVoice(PilotGuid, PilotGuid);
             Assert.Equal(PilotGuid, (await ReceiveVoice(listenerVoice)).Guid);
 
-            await broken.Send(RadioUpdate(WatcherGuid, "Broken", 1, "{\"radios\":[null,null],\"unitId\":7}"));
-            await WaitFor(() => Client(WatcherGuid).GameState.unitId == 7);
-            await SendVoice(PilotGuid, PilotGuid);
-            Assert.Equal(PilotGuid, (await ReceiveVoice(listenerVoice)).Guid);
+            // Other clients read radios 1 and 2 of everyone without checking, so what the server keeps and sends
+            // on always has all three: no list, an empty or short one, or one with a radio missing is replaced.
+            var unitId = 7;
+            foreach (var radios in new[]
+                     {
+                         "null", "[]", "[null,null]", "[{\"freq\":251000000.0,\"modulation\":0}]",
+                         "[{\"freq\":10000.0,\"modulation\":2},null,{\"freq\":252000000.0,\"modulation\":3}]"
+                     })
+            {
+                var sent = unitId++;
+                await broken.Send(RadioUpdate(WatcherGuid, "Broken", 1, "{\"radios\":" + radios + ",\"unitId\":" + sent + "}"));
+                await WaitFor(() => Client(WatcherGuid).GameState.unitId == sent);
+                Assert.True(ServerSync.HasAllRadios(Client(WatcherGuid).GameState.radios), radios + " was kept");
+                await SendVoice(PilotGuid, PilotGuid);
+                Assert.Equal(PilotGuid, (await ReceiveVoice(listenerVoice)).Guid);
+            }
+
+            // A complete list is kept as it was sent.
+            await broken.Send(RadioUpdate(WatcherGuid, "Broken", 1, TunedState.Replace("252000000.0", "253000000.0")));
+            await WaitFor(() => Client(WatcherGuid).GameState.radios[2].freq == 253000000.0);
         }
 
         [Fact]
@@ -1410,8 +1426,10 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
             "{\"ServerType\":\"IL2-SRS\",\"Version\":\"1.0.5.1\",\"MsgType\":" + type + ",\"Client\":{\"ClientGuid\":\"" +
             guid + "\",\"Name\":\"" + name + "\",\"Coalition\":" + coalition + "}}";
 
-        /// <summary>A game state with one radio on <see cref="VoiceFrequency"/>, AM.</summary>
-        private const string TunedState = "{\"radios\":[{\"freq\":251000000.0,\"modulation\":0}],\"unitId\":1}";
+        /// <summary>A game state with the intercom, radio 1 on <see cref="VoiceFrequency"/> (AM) and radio 2 off.</summary>
+        private const string TunedState =
+            "{\"radios\":[{\"freq\":10000.0,\"modulation\":2},{\"freq\":251000000.0,\"modulation\":0}," +
+            "{\"freq\":252000000.0,\"modulation\":3}],\"unitId\":1}";
 
         private const double VoiceFrequency = 251000000.0;
 
