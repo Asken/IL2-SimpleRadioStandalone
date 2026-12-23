@@ -13,6 +13,9 @@ using Ciribob.IL2.SimpleRadio.Standalone.Server.Hosting;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Network;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
+using NLog;
+using NLog.Config;
+using NLog.Targets;
 using Xunit;
 
 namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
@@ -140,13 +143,111 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
             }
         }
 
+        [Fact]
+        public async Task VoiceFromAnotherAddressThanTheConnectionIsLoggedOnce()
+        {
+            using var pilot = await Connect(PilotGuid, "Pilot", 1);
+            var server = new IPEndPoint(IPAddress.Loopback, _srsPort);
+            var token = TestContext.Current.CancellationToken;
+
+            var log = new MemoryTarget("voice-from-elsewhere") { Layout = "${level}|${message}" };
+            var rule = new LoggingRule("*", NLog.LogLevel.Warn, log);
+            var previous = LogManager.Configuration;
+            var configuration = previous ?? new LoggingConfiguration();
+            configuration.LoggingRules.Add(rule);
+            LogManager.Configuration = configuration;
+            try
+            {
+                using var elsewhere = new UdpClient(new IPEndPoint(Elsewhere, 0));
+                await elsewhere.SendAsync(Encoding.ASCII.GetBytes(PilotGuid), server, token);
+                await elsewhere.SendAsync(VoicePacket(PilotGuid), server, token);
+                await elsewhere.SendAsync(VoicePacket(PilotGuid), server, token);
+
+                // Voice from the connection's own address is handled after the ones above.
+                using var own = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+                await own.SendAsync(VoicePacket(PilotGuid), server, token);
+                await WaitFor(() => Client(PilotGuid).VoipPort != null);
+
+                var warning = Assert.Single(log.Logs, line => line.Contains("Dropping voice", StringComparison.Ordinal));
+                Assert.StartsWith("Warn|", warning);
+                Assert.Contains(PilotGuid, warning);
+                Assert.Contains(Elsewhere.ToString(), warning);
+            }
+            finally
+            {
+                configuration.LoggingRules.Remove(rule);
+                LogManager.Configuration = previous;
+            }
+        }
+
+        [Fact]
+        public async Task ReconnectingWhileTheOldConnectionClosesLeavesTheClientConnected()
+        {
+            using var watcher = await Connect(OtherGuid, "Watcher", 1);
+
+            // Each connection registers the guid while the one before it is still sending and then closes, so the
+            // server handles the takeover, the old connection's messages and its disconnect at the same time, on
+            // different threads. Other clients doing the same keep those threads busy.
+            async Task<SrsConnection> Reconnect(string guid, int times)
+            {
+                var connection = await Connect(guid, "Pilot", 1);
+                for (var i = 0; i < times; i++)
+                {
+                    var previous = connection;
+                    var closing = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            for (var sent = 0; sent < 20; sent++)
+                            {
+                                await previous.Send(Update(1, guid, "Pilot", 1));
+                            }
+                        }
+                        catch (IOException)
+                        {
+                            // The server closed it first.
+                        }
+
+                        previous.Dispose();
+                    }, TestContext.Current.CancellationToken);
+                    connection = await Connect(guid, "Pilot", 1);
+                    await closing;
+                }
+
+                return connection;
+            }
+
+            var others = Enumerable.Range(0, 3)
+                .Select(n => Reconnect("IdentityTestRacer0000" + n, 300))
+                .ToArray();
+            var current = await Reconnect(PilotGuid, 300);
+            foreach (var other in await Task.WhenAll(others))
+            {
+                other.Dispose();
+            }
+
+            await WaitFor(() => State.GetClients().Count == 2);
+
+            using (current)
+            {
+                // The guid ends up with the last connection, which is the one the server listens to.
+                await current.Send(Update(0, PilotGuid, "Pilot after reconnecting", 1));
+                await WaitFor(() => Client(PilotGuid)?.Name == "Pilot after reconnecting");
+                Assert.Equal(2, State.GetClients().Count);
+            }
+
+            // And it leaves with that connection.
+            await WaitFor(() => Client(PilotGuid) == null);
+            Assert.Single(State.GetClients());
+        }
+
         private SRClient Client(string guid) => State.GetClients().SingleOrDefault(c => c.ClientGuid == guid);
 
         private static string Sync(string guid, string name, int coalition) =>
             "{\"ServerType\":\"IL2-SRS\",\"Version\":\"1.0.5.1\",\"MsgType\":2,\"Client\":{\"ClientGuid\":\"" + guid +
             "\",\"Name\":\"" + name + "\",\"Coalition\":" + coalition + "}}";
 
-        /// <summary>An UPDATE (0) or RADIO_UPDATE (3) about <paramref name="guid"/>.</summary>
+        /// <summary>An UPDATE (0), PING (1) or RADIO_UPDATE (3) about <paramref name="guid"/>.</summary>
         private static string Update(int type, string guid, string name, int coalition) =>
             "{\"ServerType\":\"IL2-SRS\",\"Version\":\"1.0.5.1\",\"MsgType\":" + type + ",\"Client\":{\"ClientGuid\":\"" +
             guid + "\",\"Name\":\"" + name + "\",\"Coalition\":" + coalition + "}}";

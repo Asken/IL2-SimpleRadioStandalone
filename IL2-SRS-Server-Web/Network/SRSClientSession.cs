@@ -34,7 +34,14 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         // Received data string.
         private readonly StringBuilder _receiveBuffer = new StringBuilder();
 
+        /// <summary>The guid this connection registered; null until it has, and not changed after.</summary>
         public string SRSGuid { get; set; }
+
+        /// <summary>
+        /// Set when the client reconnected and its guid went to the new connection. This one is being closed,
+        /// and what it still sends is ignored.
+        /// </summary>
+        internal volatile bool Replaced;
 
         /// <summary>
         /// The client's address, as bans see it (IPv4-mapped addresses as IPv4); set when it connects. Voice for
@@ -44,6 +51,9 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
 
         /// <summary>Set once a message for another client's guid has been dropped and logged, so it is logged once.</summary>
         internal bool ReportedForeignGuid { get; set; }
+
+        /// <summary>Set once voice for this client from another address has been dropped and logged, so it is logged once.</summary>
+        internal bool ReportedVoiceFromElsewhere { get; set; }
 
         /// <summary>
         /// The <c>Auth</c> of the message that is registering this connection (a client credential token), until
@@ -117,7 +127,8 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
 
         protected override void OnDisconnected()
         {
-            _receiveBuffer.Clear();
+            // The buffer is left alone: a reconnect closes this connection from another thread, while this one
+            // may still be reading into it.
             ((ServerSync)Server).HandleDisconnect(this);
         }
 
