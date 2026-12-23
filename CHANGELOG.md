@@ -33,6 +33,7 @@
 - Client: clicking **Rename** on a controls profile without changing the name no longer removes the profile and closes SRS, and changing only the capitals no longer deletes its key bindings.
 - Client: creating, copying or renaming a controls profile to a name that is already in use is now refused. Before, the old profile was overwritten, and a profile named "global" replaced SRS's main settings.
 - Client: a controls profile that can't be read is now kept as a `.cfg.bak` file and SRS tells you about it. Before, it was replaced with an empty one without a word.
+- Web server: the Docker image is built on .NET 10.0.16 with patched busybox, fixing the vulnerabilities scanners reported in busybox. The Windows build includes .NET 10.0.16 as well.
 
 ## IL2-SRS 1.0.6.0-beta.1
 
