@@ -84,6 +84,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Network
                     {
                         _tcpClient.NoDelay = true;
 
+                        _serverSettings.ResetLocalStatusPermission();
                         CallOnMain(true);
                         if (!_connectionLifecycle.IsStopping)
                         {
@@ -458,6 +459,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Client.Network
         public void Disconnect()
         {
             _connectionLifecycle.MarkStopping();
+            _serverSettings.ResetLocalStatusPermission();
 
             try
             {

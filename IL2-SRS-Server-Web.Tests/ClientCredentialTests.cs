@@ -12,6 +12,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Ciribob.IL2.SimpleRadio.Standalone.Common.Network;
+using Ciribob.IL2.SimpleRadio.Standalone.Common.Setting;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Access;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Api;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Audit;
@@ -20,6 +21,7 @@ using Ciribob.IL2.SimpleRadio.Standalone.Server.Events;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Hosting;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Network;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Plugins;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Settings;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
@@ -629,6 +631,62 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
             Assert.DoesNotContain(watcher.Raw, line => line.Contains("REFUSE renamed", StringComparison.Ordinal));
             Assert.Equal("Pilot", Client(PilotGuid).Name);
             Assert.Equal(1, Client(PilotGuid).Coalition);
+        }
+
+        /// <summary>Gives Pilot, on either side, a roster assignment, and waits until the server has it.</summary>
+        private async Task UseRoster()
+        {
+            File.WriteAllText(_data.File("pilots.json"), """
+                {"players":[
+                  {"name":"Pilot","coalitionCode":1,"callsign":"EAGLE","Vehicle":"Mosquito","Airfield":"Bierset"},
+                  {"name":"Pilot","coalitionCode":2,"callsign":"RAVEN","Vehicle":"Ju 88","Airfield":"Bonn"}
+                ]}
+                """);
+            Assert.Null(ServerSettingsStore.Instance.Set(ServerSettingsKeys.ASSIGNED_CALLSIGNS_JSON_FILE, "pilots.json"));
+            await WaitFor(() => Client(PilotGuid)?.AssignedCallsign == "EAGLE");
+        }
+
+        [Fact]
+        public async Task AChangedAccountShowsTheRosterAssignmentOnlyToItsOwnSide()
+        {
+            var token = Issue("Rudy", TestRoles.RciRole());
+            var id = Access.List().Single().Id;
+            using var ally = await Connect(WatcherGuid, "Ally", 1);
+            using var enemy = await Connect(OtherGuid, "Enemy", 2);
+            using var pilot = await Connect(PilotGuid, "Pilot", 1, token);
+            await UseRoster();
+            await ally.ReadAvailable();
+            await enemy.ReadAvailable();
+
+            Assert.Equal(ClientCredentialOutcome.Done,
+                Access.SetRoles(id, new[] { TestRoles.RciRole("BLAZE") }, "admin").Outcome);
+
+            // Both sides hear of the account; only the client's own side gets its assignment with it.
+            var toAlly = (await ally.ReadAvailable()).Single(m => Mentions(m, PilotGuid)).GetProperty("Client");
+            var toEnemy = (await enemy.ReadAvailable()).Single(m => Mentions(m, PilotGuid)).GetProperty("Client");
+            Assert.Contains("BLAZE", toAlly.ToString(), StringComparison.Ordinal);
+            Assert.Contains("BLAZE", toEnemy.ToString(), StringComparison.Ordinal);
+            Assert.Equal("EAGLE", toAlly.GetProperty("AssignedCallsign").GetString());
+            Assert.Equal("Bierset", toAlly.GetProperty("AssignedAirfield").GetString());
+            Assert.DoesNotContain(enemy.Raw, line => line.Contains("EAGLE", StringComparison.Ordinal) ||
+                                                     line.Contains("Mosquito", StringComparison.Ordinal) ||
+                                                     line.Contains("Bierset", StringComparison.Ordinal));
+        }
+
+        [Fact]
+        public async Task ASecondSyncDoesNotShowTheOtherSidesRoster()
+        {
+            using var pilot = await Connect(PilotGuid, "Pilot", 1);
+            using var enemy = await Connect(OtherGuid, "Enemy", 2);
+            await UseRoster();
+            await enemy.ReadAvailable();
+
+            // Claims the pilot's side, which only an UPDATE that the rules check can change to.
+            await enemy.Send(Sync(OtherGuid, "Enemy", 1));
+
+            Assert.Contains(await enemy.ReadAvailable(), m => m.GetProperty("MsgType").GetInt32() == 2);
+            Assert.DoesNotContain(enemy.Raw, line => line.Contains("EAGLE", StringComparison.Ordinal));
+            Assert.Equal(2, Client(OtherGuid).Coalition);
         }
 
         [Fact]
