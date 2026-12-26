@@ -32,6 +32,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Common.Setting
         DSERVER_RCON_PASSWORD,
         SERVER_NAME,
         PUBLIC_ADMIN_URL,
+        ALLOW_LOCAL_STATUS_API,
         // Computed by a server that checks RCI controllers (one with the rci role); never stored.
         RCI_AVAILABLE
     }
@@ -63,6 +64,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Common.Setting
             { ServerSettingsKeys.GLOBAL_LOBBY_FREQUENCIES.ToString(), "248.22" },
             { ServerSettingsKeys.UPNP_ENABLED.ToString(), "false" },
             { ServerSettingsKeys.SHOW_TRANSMITTER_NAME.ToString(), "true" },
+            { ServerSettingsKeys.ALLOW_LOCAL_STATUS_API.ToString(), "true" },
             { ServerSettingsKeys.SECOND_RADIO_ENABLED.ToString(), "true" },
             { ServerSettingsKeys.CHANNEL_LIMIT.ToString(), "5" },
             { ServerSettingsKeys.SHOW_SQUAD_CHANNEL_LABELS.ToString(), "false" },
