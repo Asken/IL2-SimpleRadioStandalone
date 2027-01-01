@@ -29,6 +29,20 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         /// </summary>
         internal const int MaxMessageLength = 64 * 1024;
 
+        /// <summary>
+        /// The most bytes that may wait to be sent to a client. One that reads too slowly, or not at all, is
+        /// disconnected when more do. The list of some hundreds of clients, the largest message, is well below it.
+        /// </summary>
+        internal const long MaxPendingBytes = 5 * 1024 * 1024;
+
+        /// <summary>
+        /// The system's receive buffer for a connection. It bounds what is read, and so decoded and kept, at once:
+        /// the session's own buffer grows to what a read can fill.
+        /// </summary>
+        private const int ReceiveBufferBytes = 64 * 1024;
+
+        private int _tooSlow;
+
         private readonly BanStore _banList;
 
         // Received data string.
@@ -101,8 +115,57 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             _banList = banList;
         }
 
+        /// <summary>
+        /// Queues data for the client, unless too much is waiting already. Checked here and not when a send
+        /// completes: to a client that doesn't read, none does.
+        /// </summary>
+        public override bool SendAsync(byte[] buffer, long offset, long size)
+        {
+            if (Volatile.Read(ref _tooSlow) != 0)
+            {
+                return false;
+            }
+
+            var queued = base.SendAsync(buffer, offset, size);
+            if (BytesPending + BytesSending > MaxPendingBytes && Interlocked.Exchange(ref _tooSlow, 1) == 0)
+            {
+                Logger.Warn($"Disconnecting {RemoteAddress} ({SRSGuid ?? "not registered"}): more than {MaxPendingBytes / (1024 * 1024)} MB is waiting to be sent to it");
+                // Not on this thread: it may be sending to all clients, and a disconnect sends to them too.
+                ThreadPool.QueueUserWorkItem(_ => Guard("disconnecting a slow client", () => Disconnect()));
+            }
+
+            return queued;
+        }
+
+        /// <summary>
+        /// Runs a handler of this connection. They are called on threads of the pool, where an exception nobody
+        /// catches ends the whole server; here it costs this connection at most. True when there was none.
+        /// </summary>
+        private bool Guard(string what, Action handler)
+        {
+            try
+            {
+                handler();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex, $"Exception {what} ({RemoteAddress}, {SRSGuid ?? "not registered"})");
+                return false;
+            }
+        }
+
         protected override void OnConnected()
         {
+            if (!Guard("accepting a connection", HandleConnected))
+            {
+                Disconnect();
+            }
+        }
+
+        private void HandleConnected()
+        {
+            Socket.ReceiveBufferSize = ReceiveBufferBytes;
             var clientIp = (IPEndPoint)Socket.RemoteEndPoint;
             RemoteAddress = BanStore.Normalize(clientIp.Address);
 
@@ -115,21 +178,11 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             }
         }
 
-        protected override void OnSent(long sent, long pending)
-        {
-            // Disconnect slow client with 50MB send buffer
-            if (pending > 5e+7)
-            {
-                Logger.Error($"Disconnecting - pending is too large");
-                Disconnect();
-            }
-        }
-
         protected override void OnDisconnected()
         {
             // The buffer is left alone: a reconnect closes this connection from another thread, while this one
             // may still be reading into it.
-            ((ServerSync)Server).HandleDisconnect(this);
+            Guard("closing a connection", () => ((ServerSync)Server).HandleDisconnect(this));
         }
 
         /// <summary>
@@ -178,6 +231,14 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         }
 
         protected override void OnReceived(byte[] buffer, long offset, long size)
+        {
+            if (!Guard("reading from a connection", () => HandleReceived(buffer, offset, size)))
+            {
+                Disconnect();
+            }
+        }
+
+        private void HandleReceived(byte[] buffer, long offset, long size)
         {
             _receiveBuffer.Append(Encoding.UTF8.GetString(buffer, (int)offset, (int)size));
 
