@@ -166,6 +166,12 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                     message.Client.GameState.radios = new PlayerGameState().radios;
                 }
 
+                MakeRadiosSafe(message.Client.GameState?.radios);
+                if (message.Client.GameState?.radios.Length > RadioCount)
+                {
+                    message.Client.GameState.radios = message.Client.GameState.radios[..RadioCount];
+                }
+
                 // A connection speaks only for the guid it registered; anything about another client is dropped.
                 if (state.SRSGuid != null &&
                     !string.Equals(message.Client.ClientGuid, state.SRSGuid, StringComparison.Ordinal))
@@ -220,6 +226,21 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         internal static bool HasAllRadios(RadioInformation[] radios)
         {
             return radios != null && radios.Length >= RadioCount && Array.TrueForAll(radios, radio => radio != null);
+        }
+
+        /// <summary>
+        /// A frequency such as 1e999 is read as infinity, which isn't a JSON number: it is not passed on to the
+        /// other clients, but becomes 0.
+        /// </summary>
+        private static void MakeRadiosSafe(RadioInformation[] radios)
+        {
+            foreach (var radio in radios ?? Array.Empty<RadioInformation>())
+            {
+                if (!double.IsFinite(radio.freq))
+                {
+                    radio.freq = 0;
+                }
+            }
         }
 
         private bool HandleConnectedClient(SRSClientSession state, NetworkMessage message)

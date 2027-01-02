@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- Web server: one client can no longer use up the server's memory. A client that more than 5 MB is waiting to be sent to is disconnected, also when it reads nothing at all, and a connection's receive buffer is limited. An error while handling a connection closes that connection instead of ending the server. A connection that keeps sending more than 500 messages a second is closed: before, one that flooded the server made the other players fall behind and get disconnected. Extra radios are dropped, and frequencies that are not numbers are no longer passed on to other clients.
 - Client: **Autostart Roster Overlay** opens the Pilot Roster when SRS starts again. Since 1.0.4.8 it only opened after connecting to a server that provides roster data, so it looked as if the setting did nothing. Until you connect to such a server, the window says the roster is not available. (#21)
 - Client: clicking **Rename** on a controls profile without changing the name no longer removes the profile and closes SRS, and changing only the capitals no longer deletes its key bindings.
 - Client: creating, copying or renaming a controls profile to a name that is already in use is now refused. Before, the old profile was overwritten, and a profile named "global" replaced SRS's main settings.
