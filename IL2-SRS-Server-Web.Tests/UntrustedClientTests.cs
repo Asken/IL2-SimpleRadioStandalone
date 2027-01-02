@@ -8,7 +8,9 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Ciribob.IL2.SimpleRadio.Standalone.Server.Hosting;
+using Ciribob.IL2.SimpleRadio.Standalone.Server.Network;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
@@ -79,23 +81,53 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Tests
         {
             using var stuck = await ConnectAsync(receiveBuffer: 4096);
             await stuck.SendAsync(Message(Sync, Guid(1)));
+            using var other = await ConnectAsync();
+            await other.SendAsync(Message(Sync, Guid(2)));
+            await other.ReadAsync(Sync);
+
+            // More than the limit and what the system's own buffers hold.
+            var session = (SRSClientSession)_app.Services.GetRequiredService<ServerState>().GetClients()
+                .Single(client => client.ClientGuid == Guid(1)).ClientSession;
+            var line = Encoding.UTF8.GetBytes(new string(' ', 64 * 1024 - 1) + "\n");
+            for (var i = 0; i < 64 * 16 && session.SendAsync(line); i++)
+            {
+            }
+
+            var left = await other.ReadAsync(ClientDisconnect);
+            Assert.Equal(Guid(1), left.GetProperty("Client").GetProperty("ClientGuid").GetString());
+        }
+
+        [Fact]
+        public async Task AClientThatFloodsIsDisconnectedAndNotTheOthers()
+        {
+            using var other = await ConnectAsync();
+            await other.SendAsync(Message(Sync, Guid(1)));
+            await other.ReadAsync(Sync);
+
+            // As many as may come at once are fine.
             using var busy = await ConnectAsync();
             await busy.SendAsync(Message(Sync, Guid(2)));
+            await busy.SendAsync(Updates(SRSClientSession.MaxMessageBurst - 1));
+            await busy.SendAsync(Message(Sync, Guid(2)));
+            await busy.ReadAsync(Sync);
             await busy.ReadAsync(Sync);
 
-            using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-            var sending = Task.Run(async () =>
+            try
             {
-                for (var i = 0; !stop.IsCancellationRequested; i++)
-                {
-                    await busy.SendAsync(Message(RadioUpdate, Guid(2), frequency: $"{(i % 200 + 1) * 1000000}.0"));
-                }
-            }, TestContext.Current.CancellationToken);
+                await busy.SendAsync(Updates(4 * SRSClientSession.MaxMessageBurst));
+            }
+            catch (IOException)
+            {
+                // Closed by the server while still sending.
+            }
 
-            var left = await busy.ReadAsync(ClientDisconnect, seconds: 40);
-            Assert.Equal(Guid(1), left.GetProperty("Client").GetProperty("ClientGuid").GetString());
-            stop.Cancel();
-            await sending;
+            var left = await other.ReadAsync(ClientDisconnect);
+            Assert.Equal(Guid(2), left.GetProperty("Client").GetProperty("ClientGuid").GetString());
+            await other.SendAsync(Message(Sync, Guid(1)));
+            await other.ReadAsync(Sync);
+
+            static string Updates(int count) => string.Join("\n", Enumerable.Range(0, count)
+                .Select(i => Message(RadioUpdate, Guid(2), frequency: $"{(i % 2 + 1) * 1000000}.0")));
         }
 
         private static string Guid(int number) => "UntrustedClientTests_" + number;

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.IO;
@@ -40,6 +41,19 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         /// the session's own buffer grows to what a read can fill.
         /// </summary>
         private const int ReceiveBufferBytes = 64 * 1024;
+
+        /// <summary>
+        /// The messages a second a connection may send over time. What it sends goes to every other client, so one
+        /// that floods would leave them too far behind, and they would be disconnected instead of it. A client
+        /// sends a few a second at most.
+        /// </summary>
+        internal const int MaxMessagesPerSecond = 500;
+
+        /// <summary>The messages a connection may send at once, such as after its network was held up.</summary>
+        internal const int MaxMessageBurst = 1000;
+
+        private double _messageAllowance = MaxMessageBurst;
+        private long _allowanceTimestamp = Stopwatch.GetTimestamp();
 
         private int _tooSlow;
 
@@ -185,12 +199,30 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             Guard("closing a connection", () => ((ServerSync)Server).HandleDisconnect(this));
         }
 
-        /// <summary>
-        /// The complete messages in the buffer, which keeps only the unfinished line after them. False when a
-        /// line is longer than <see cref="MaxMessageLength"/>: the connection is to be closed.
-        /// </summary>
-        private bool TryTakeMessages(out List<(NetworkMessage Message, string Auth)> messages)
+        /// <summary>Counts one message; false when the connection sends more than it may.</summary>
+        private bool TryUseMessageAllowance()
         {
+            var now = Stopwatch.GetTimestamp();
+            _messageAllowance = Math.Min(MaxMessageBurst, _messageAllowance +
+                Stopwatch.GetElapsedTime(_allowanceTimestamp, now).TotalSeconds * MaxMessagesPerSecond);
+            _allowanceTimestamp = now;
+            if (_messageAllowance < 1)
+            {
+                return false;
+            }
+
+            _messageAllowance--;
+            return true;
+        }
+
+        /// <summary>
+        /// The complete messages in the buffer, which keeps only the unfinished line after them. When the
+        /// connection is to be closed, <paramref name="refusal"/> says why: a line longer than
+        /// <see cref="MaxMessageLength"/>, or too many of them.
+        /// </summary>
+        private void TakeMessages(out List<(NetworkMessage Message, string Auth)> messages, out string refusal)
+        {
+            refusal = null;
             messages = new List<(NetworkMessage Message, string Auth)>();
             var content = _receiveBuffer.ToString();
             var start = 0;
@@ -200,7 +232,14 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 var length = end - start;
                 if (length > MaxMessageLength)
                 {
-                    return false;
+                    refusal = "message too long";
+                    return;
+                }
+
+                if (!TryUseMessageAllowance())
+                {
+                    refusal = "too many messages";
+                    return;
                 }
 
                 var json = content.Substring(start, length).Trim();
@@ -227,7 +266,10 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
             }
 
             _receiveBuffer.Remove(0, start);
-            return _receiveBuffer.Length <= MaxMessageLength;
+            if (_receiveBuffer.Length > MaxMessageLength)
+            {
+                refusal = "message too long";
+            }
         }
 
         protected override void OnReceived(byte[] buffer, long offset, long size)
@@ -242,7 +284,7 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
         {
             _receiveBuffer.Append(Encoding.UTF8.GetString(buffer, (int)offset, (int)size));
 
-            var complete = TryTakeMessages(out var messages);
+            TakeMessages(out var messages, out var refusal);
             foreach (var (message, auth) in messages)
             {
                 // A refused client is disconnected; the rest of what it sent is dropped.
@@ -259,13 +301,13 @@ namespace Ciribob.IL2.SimpleRadio.Standalone.Server.Network
                 ((ServerSync)Server).HandleMessage(this, message);
             }
 
-            if (!complete && IsConnected)
+            if (refusal != null && IsConnected)
             {
-                Logger.Warn($"Disconnecting {RemoteAddress} ({SRSGuid ?? "not registered"}): it sent more than {MaxMessageLength} characters without ending the message");
+                Logger.Warn($"Disconnecting {RemoteAddress} ({SRSGuid ?? "not registered"}): {refusal} (at most {MaxMessageLength} characters in one, and {MaxMessagesPerSecond} a second)");
                 _receiveBuffer.Clear();
                 if (SRSGuid == null)
                 {
-                    ((ServerSync)Server).Events.PublishConnectionRejected(RemoteAddress?.ToString(), "message too long");
+                    ((ServerSync)Server).Events.PublishConnectionRejected(RemoteAddress?.ToString(), refusal);
                 }
 
                 Disconnect();
